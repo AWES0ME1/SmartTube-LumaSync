@@ -1,0 +1,134 @@
+name: Sync Official SmartTube & Build LumaSync OTA
+
+on:
+  schedule:
+    # Check yuliskov/SmartTube for new official releases every 6 hours
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Rebuild even if latest upstream tag is already published'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout LumaSync patcher repo
+        uses: actions/checkout@v4
+
+      - name: Check latest upstream yuliskov/SmartTube release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_TAG=$(gh api repos/yuliskov/SmartTube/releases?per_page=10 --jq '[.[] | select(.draft == false)] | .[0].tag_name')
+          echo "Latest upstream SmartTube tag: ${UPSTREAM_TAG}"
+          RELEASE_TAG="v${UPSTREAM_TAG}"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${FORCE_REBUILD}" != "true" ]] && gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists. Nothing to build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building new SmartTube Luma release ${RELEASE_TAG}..."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 17
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK 34
+        if: steps.check.outputs.should_build == 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK platforms & build-tools
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "build-tools;30.0.3"
+
+      - name: Clone official yuliskov/SmartTube at ${{ steps.check.outputs.upstream_tag }}
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          git clone --branch "${{ steps.check.outputs.upstream_tag }}" --depth 1 --recurse-submodules --shallow-submodules https://github.com/yuliskov/SmartTube.git ./SmartTubeSrc
+
+      - name: Restore persistent release signing keystore & apply LumaSync 38 Hz hook
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          echo "${SIGNING_KEYSTORE_BASE64}" | base64 -d > /tmp/smarttube-luma.jks
+          cat > ./SmartTubeSrc/keystore.properties <<EOF
+          storeFile=/tmp/smarttube-luma.jks
+          storePassword=${SIGNING_PASSWORD}
+          keyAlias=${SIGNING_KEY_ALIAS}
+          keyPassword=${SIGNING_PASSWORD}
+          EOF
+
+          python3 ./patch/apply_lumasync_hook.py \
+            --smarttube-dir ./SmartTubeSrc \
+            --github-repo "${GITHUB_REPOSITORY}"
+
+      - name: Build signed SmartTube Luma APKs
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: ./SmartTubeSrc
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleStbetaRelease --no-daemon
+
+      - name: Generate SmartTube OTA JSON manifest & publish GitHub Releases
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p ./dist
+          cp ./SmartTubeSrc/smarttubetv/build/outputs/apk/stbeta/release/*.apk ./dist/
+
+          python3 ./patch/generate_update_manifest.py \
+            --smarttube-dir ./SmartTubeSrc \
+            --github-repo "${GITHUB_REPOSITORY}" \
+            --release-tag "${RELEASE_TAG}" \
+            --output ./dist/smarttube_luma.json
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" ./dist/*.apk ./dist/smarttube_luma.json --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${RELEASE_TAG}" ./dist/*.apk ./dist/smarttube_luma.json \
+              --title "SmartTube Luma ${UPSTREAM_TAG} (38 Hz Direct Hue Sync)" \
+              --notes "Automated build of official yuliskov/SmartTube \`${UPSTREAM_TAG}\` with LumaSync 38 Hz Dual-EGL Direct Frame Bridge (zero MediaProjection, zero top-right casting icon)." \
+              --repo "${GITHUB_REPOSITORY}"
+          fi
+
+          # Update rolling 'latest' tag hosting smarttube_luma.json for SmartTube's built-in TV OTA updater
+          if gh release view "latest" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "latest" ./dist/smarttube_luma.json --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "latest" ./dist/smarttube_luma.json \
+              --title "Latest OTA Update Manifest" \
+              --notes "Rolling OTA manifest endpoint polled by SmartTube Luma's in-app updater." \
+              --prerelease \
+              --repo "${GITHUB_REPOSITORY}"
+          fi
+
+          rm -f /tmp/smarttube-luma.jks ./SmartTubeSrc/keystore.properties

@@ -1,0 +1,911 @@
+package com.google.android.exoplayer2;
+
+import android.annotation.SuppressLint;
+import android.annotation.TargetApi;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.graphics.SurfaceTexture;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLExt;
+import android.opengl.EGLSurface;
+import android.opengl.GLES11Ext;
+import android.opengl.GLES20;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Process;
+import android.os.SystemClock;
+import android.view.Surface;
+import com.google.android.exoplayer2.video.ColorInfo;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Zero-overhead Dual-EGL-Context OpenGL ES 2.0 Video Tee + 38 Hz Loopback UDP Sender
+ * injected into SmartTube's SimpleExoPlayer for LumaSync Hue Entertainment streaming.
+ *
+ * - Renders full-resolution 4K/60fps video straight onto SmartTube's native SurfaceView
+ *   with exact hardware presentation timestamps (zero MediaProjection, zero top-right cast icon).
+ * - Samples 32x18 RGBA thumbnails asynchronously on a second shared-EGL-context background
+ *   thread and transmits 2,320-byte UDP packets to 127.0.0.1:21100.
+ */
+@SuppressLint("NewApi")
+@TargetApi(21)
+public final class LumaSyncVideoBridge {
+
+  private static final int SAMPLE_W = 32;
+  private static final int SAMPLE_H = 18;
+  private static final int PIXEL_BYTES = SAMPLE_W * SAMPLE_H * 4;
+  private static final int HEADER_BYTES = 16;
+  private static final int PACKET_BYTES = HEADER_BYTES + PIXEL_BYTES;
+  private static final int LOOPBACK_PORT = 21100;
+  private static final long MIN_SAMPLE_INTERVAL_MS = 26L; // ~38 Hz
+
+  private static final byte CMD_FRAME = 1;
+  private static final byte CMD_STOP = 2;
+
+  private static final String LUMASYNC_PKG = "com.goldenaspens.lumasync";
+  private static final String LUMASYNC_SVC = "com.goldenaspens.lumasync.capture.DirectBridgeService";
+  private static final String LUMASYNC_ACTION = "com.goldenaspens.lumasync.ACTION_DIRECT_BRIDGE";
+
+  private static final String VERTEX_SHADER =
+      "attribute vec4 aPosition;\n"
+          + "attribute vec4 aTexCoord;\n"
+          + "uniform mat4 uTexMatrix;\n"
+          + "varying vec2 vTexCoord;\n"
+          + "void main() {\n"
+          + "  gl_Position = aPosition;\n"
+          + "  vTexCoord = (uTexMatrix * aTexCoord).xy;\n"
+          + "}\n";
+
+  private static final String FRAGMENT_SHADER =
+      "#extension GL_OES_EGL_image_external : require\n"
+          + "precision mediump float;\n"
+          + "varying vec2 vTexCoord;\n"
+          + "uniform samplerExternalOES sTexture;\n"
+          + "void main() {\n"
+          + "  gl_FragColor = texture2D(sTexture, vTexCoord);\n"
+          + "}\n";
+
+  private final Context appContext;
+  private final boolean bypassForDrm;
+
+  private HandlerThread displayThread;
+  private Handler displayHandler;
+  private HandlerThread readbackThread;
+  private Handler readbackHandler;
+
+  private EGLDisplay eglDisplay = EGL14.EGL_NO_DISPLAY;
+  private EGLConfig eglConfig;
+  private EGLContext displayContext = EGL14.EGL_NO_CONTEXT;
+  private EGLSurface windowSurface = EGL14.EGL_NO_SURFACE;
+  private EGLSurface displayPbuffer = EGL14.EGL_NO_SURFACE;
+  private final int[] surfaceDims = new int[2];
+
+  private int program;
+  private int oesTexId;
+  private int aPosLoc = -1;
+  private int aTexLoc = -1;
+  private int uTexMatrixLoc = -1;
+
+  private final int[] sharedTexIds = new int[2];
+  private final int[] displayFboIds = new int[2];
+  private int writeSlot = 0;
+
+  private EGLContext readbackContext = EGL14.EGL_NO_CONTEXT;
+  private EGLSurface readbackPbuffer = EGL14.EGL_NO_SURFACE;
+  private final int[] readbackFboIds = new int[2];
+  private volatile boolean readbackReady = false;
+  private final AtomicBoolean readbackBusy = new AtomicBoolean(false);
+
+  private final ByteBuffer readBuf =
+      ByteBuffer.allocateDirect(PIXEL_BYTES).order(ByteOrder.nativeOrder());
+  private final byte[] udpBuf = new byte[PACKET_BYTES];
+  private final byte[] stopBuf = new byte[HEADER_BYTES];
+  private DatagramSocket udpSocket;
+  private InetAddress loopbackAddr;
+
+  private SurfaceTexture surfaceTexture;
+  private volatile Surface decoderInputSurface;
+  private volatile boolean glInitialized = false;
+  private volatile boolean glFailed = false;
+  private volatile boolean released = false;
+  private volatile boolean isHdrVideo = false;
+  private volatile boolean serviceBound = false;
+
+  private final float[] texMatrix = new float[16];
+  private final FloatBuffer quadVertices =
+      createFloatBuffer(new float[] {-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f});
+  private final FloatBuffer displayTexCoords =
+      createFloatBuffer(new float[] {0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f});
+  private final FloatBuffer sampleTexCoords =
+      createFloatBuffer(new float[] {0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f});
+
+  private long lastSampleMs = 0L;
+
+  private final ServiceConnection serviceConnection =
+      new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {}
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+          serviceBound = false;
+        }
+      };
+
+  public LumaSyncVideoBridge(Context context, boolean hasDrmSessionManager) {
+    this.appContext = context != null ? context.getApplicationContext() : null;
+    this.bypassForDrm = hasDrmSessionManager;
+
+    udpBuf[0] = 'L';
+    udpBuf[1] = 'U';
+    udpBuf[2] = 'M';
+    udpBuf[3] = 'A';
+    udpBuf[4] = CMD_FRAME;
+    udpBuf[6] = (byte) ((SAMPLE_W >> 8) & 0xFF);
+    udpBuf[7] = (byte) (SAMPLE_W & 0xFF);
+    udpBuf[8] = (byte) ((SAMPLE_H >> 8) & 0xFF);
+    udpBuf[9] = (byte) (SAMPLE_H & 0xFF);
+
+    stopBuf[0] = 'L';
+    stopBuf[1] = 'U';
+    stopBuf[2] = 'M';
+    stopBuf[3] = 'A';
+    stopBuf[4] = CMD_STOP;
+  }
+
+  public boolean isDecoderSurface(Surface candidate) {
+    Surface dec = decoderInputSurface;
+    return candidate != null && dec != null && candidate == dec;
+  }
+
+  public void onVideoFormatChanged(Format format) {
+    if (format == null) {
+      return;
+    }
+    ColorInfo ci = format.colorInfo;
+    if (ci == null) {
+      isHdrVideo = false;
+      return;
+    }
+    isHdrVideo =
+        ci.colorTransfer == C.COLOR_TRANSFER_ST2084
+            || ci.colorTransfer == C.COLOR_TRANSFER_HLG
+            || ci.colorSpace == C.COLOR_SPACE_BT2020;
+  }
+
+  public Surface prepareDecoderSurface(final Surface targetOutputSurface) {
+    if (Build.VERSION.SDK_INT < 21 || bypassForDrm || released || glFailed) {
+      return targetOutputSurface;
+    }
+    if (targetOutputSurface == null) {
+      return null;
+    }
+    if (!targetOutputSurface.isValid()) {
+      return targetOutputSurface;
+    }
+
+    if (!ensureGlPipelineInitialized()) {
+      return targetOutputSurface;
+    }
+
+    ensureLumaSyncServiceBoundAsync();
+
+    final CountDownLatch latch = new CountDownLatch(1);
+    displayHandler.post(
+        new Runnable() {
+          @Override
+          public void run() {
+            try {
+              attachWindowSurfaceOnGlThread(targetOutputSurface);
+            } finally {
+              latch.countDown();
+            }
+          }
+        });
+    try {
+      latch.await(1500, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+
+    Surface dec = decoderInputSurface;
+    return dec != null ? dec : targetOutputSurface;
+  }
+
+  public void onPreviousSurfaceDetached(final boolean clearedToNull) {
+    if (!glInitialized || released || displayHandler == null) {
+      return;
+    }
+    if (!clearedToNull) {
+      return;
+    }
+    final CountDownLatch latch = new CountDownLatch(1);
+    displayHandler.post(
+        new Runnable() {
+          @Override
+          public void run() {
+            try {
+              destroyWindowSurfaceOnGlThread();
+              if (eglDisplay != EGL14.EGL_NO_DISPLAY && displayPbuffer != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglMakeCurrent(eglDisplay, displayPbuffer, displayPbuffer, displayContext);
+              }
+            } finally {
+              latch.countDown();
+            }
+          }
+        });
+    try {
+      latch.await(800, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    notifyStop();
+  }
+
+  public void notifyStop() {
+    if (readbackHandler != null && !released) {
+      readbackHandler.post(
+          new Runnable() {
+            @Override
+            public void run() {
+              sendStopPacketOnReadbackThread();
+            }
+          });
+    }
+  }
+
+  public void release() {
+    if (released) {
+      return;
+    }
+    released = true;
+
+    unbindLumaSyncServiceSafe();
+
+    if (readbackHandler != null) {
+      final CountDownLatch rbLatch = new CountDownLatch(1);
+      readbackHandler.post(
+          new Runnable() {
+            @Override
+            public void run() {
+              try {
+                sendStopPacketOnReadbackThread();
+                if (udpSocket != null) {
+                  try {
+                    udpSocket.close();
+                  } catch (Throwable ignored) {
+                  }
+                  udpSocket = null;
+                }
+                if (readbackFboIds[0] != 0) {
+                  try {
+                    GLES20.glDeleteFramebuffers(2, readbackFboIds, 0);
+                  } catch (Throwable ignored) {
+                  }
+                  readbackFboIds[0] = 0;
+                  readbackFboIds[1] = 0;
+                }
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                  try {
+                    EGL14.eglMakeCurrent(
+                        eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                  } catch (Throwable ignored) {
+                  }
+                  if (readbackPbuffer != EGL14.EGL_NO_SURFACE) {
+                    try {
+                      EGL14.eglDestroySurface(eglDisplay, readbackPbuffer);
+                    } catch (Throwable ignored) {
+                    }
+                    readbackPbuffer = EGL14.EGL_NO_SURFACE;
+                  }
+                  if (readbackContext != EGL14.EGL_NO_CONTEXT) {
+                    try {
+                      EGL14.eglDestroyContext(eglDisplay, readbackContext);
+                    } catch (Throwable ignored) {
+                    }
+                    readbackContext = EGL14.EGL_NO_CONTEXT;
+                  }
+                }
+              } finally {
+                rbLatch.countDown();
+              }
+            }
+          });
+      try {
+        rbLatch.await(800, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+    if (readbackThread != null) {
+      try {
+        readbackThread.quitSafely();
+      } catch (Throwable ignored) {
+      }
+    }
+
+    if (displayHandler != null) {
+      final CountDownLatch dispLatch = new CountDownLatch(1);
+      displayHandler.post(
+          new Runnable() {
+            @Override
+            public void run() {
+              try {
+                if (decoderInputSurface != null) {
+                  try {
+                    decoderInputSurface.release();
+                  } catch (Throwable ignored) {
+                  }
+                  decoderInputSurface = null;
+                }
+                if (surfaceTexture != null) {
+                  try {
+                    surfaceTexture.release();
+                  } catch (Throwable ignored) {
+                  }
+                  surfaceTexture = null;
+                }
+                if (displayFboIds[0] != 0) {
+                  try {
+                    GLES20.glDeleteFramebuffers(2, displayFboIds, 0);
+                  } catch (Throwable ignored) {
+                  }
+                }
+                if (sharedTexIds[0] != 0) {
+                  try {
+                    GLES20.glDeleteTextures(2, sharedTexIds, 0);
+                  } catch (Throwable ignored) {
+                  }
+                }
+                if (oesTexId != 0) {
+                  try {
+                    GLES20.glDeleteTextures(1, new int[] {oesTexId}, 0);
+                  } catch (Throwable ignored) {
+                  }
+                  oesTexId = 0;
+                }
+                if (program != 0) {
+                  try {
+                    GLES20.glDeleteProgram(program);
+                  } catch (Throwable ignored) {
+                  }
+                  program = 0;
+                }
+                destroyWindowSurfaceOnGlThread();
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                  try {
+                    EGL14.eglMakeCurrent(
+                        eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                  } catch (Throwable ignored) {
+                  }
+                  if (displayPbuffer != EGL14.EGL_NO_SURFACE) {
+                    try {
+                      EGL14.eglDestroySurface(eglDisplay, displayPbuffer);
+                    } catch (Throwable ignored) {
+                    }
+                    displayPbuffer = EGL14.EGL_NO_SURFACE;
+                  }
+                  if (displayContext != EGL14.EGL_NO_CONTEXT) {
+                    try {
+                      EGL14.eglDestroyContext(eglDisplay, displayContext);
+                    } catch (Throwable ignored) {
+                    }
+                    displayContext = EGL14.EGL_NO_CONTEXT;
+                  }
+                  try {
+                    EGL14.eglTerminate(eglDisplay);
+                  } catch (Throwable ignored) {
+                  }
+                  eglDisplay = EGL14.EGL_NO_DISPLAY;
+                }
+              } finally {
+                dispLatch.countDown();
+              }
+            }
+          });
+      try {
+        dispLatch.await(1200, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+    if (displayThread != null) {
+      try {
+        displayThread.quitSafely();
+      } catch (Throwable ignored) {
+      }
+    }
+  }
+
+  private synchronized boolean ensureGlPipelineInitialized() {
+    if (glInitialized) {
+      return decoderInputSurface != null;
+    }
+    if (glFailed) {
+      return false;
+    }
+
+    displayThread = new HandlerThread("LumaSTVideoGL", Process.THREAD_PRIORITY_DISPLAY);
+    displayThread.start();
+    displayHandler = new Handler(displayThread.getLooper());
+
+    readbackThread = new HandlerThread("LumaSTReadGL", Process.THREAD_PRIORITY_BACKGROUND);
+    readbackThread.start();
+    readbackHandler = new Handler(readbackThread.getLooper());
+
+    final CountDownLatch dispLatch = new CountDownLatch(1);
+    final boolean[] dispOk = new boolean[] {false};
+    displayHandler.post(
+        new Runnable() {
+          @Override
+          public void run() {
+            try {
+              initDisplayGlOnThread();
+              dispOk[0] = true;
+            } catch (Throwable t) {
+              dispOk[0] = false;
+            } finally {
+              dispLatch.countDown();
+            }
+          }
+        });
+    try {
+      dispLatch.await(3000, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+
+    if (!dispOk[0] || decoderInputSurface == null) {
+      glFailed = true;
+      return false;
+    }
+
+    final CountDownLatch rbLatch = new CountDownLatch(1);
+    readbackHandler.post(
+        new Runnable() {
+          @Override
+          public void run() {
+            try {
+              initUdpOnReadbackThread();
+              initReadbackGlOnThread();
+              readbackReady = true;
+            } catch (Throwable t) {
+              readbackReady = false;
+            } finally {
+              rbLatch.countDown();
+            }
+          }
+        });
+    try {
+      rbLatch.await(2000, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+
+    glInitialized = true;
+    return true;
+  }
+
+  private void ensureLumaSyncServiceBoundAsync() {
+    if (appContext == null || serviceBound || readbackHandler == null) {
+      return;
+    }
+    readbackHandler.post(
+        new Runnable() {
+          @Override
+          public void run() {
+            if (serviceBound || released || appContext == null) {
+              return;
+            }
+            try {
+              Intent intent = new Intent(LUMASYNC_ACTION);
+              intent.setComponent(new ComponentName(LUMASYNC_PKG, LUMASYNC_SVC));
+              try {
+                appContext.startService(intent);
+              } catch (Throwable ignored) {
+              }
+              serviceBound =
+                  appContext.bindService(
+                      intent,
+                      serviceConnection,
+                      Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
+            } catch (Throwable ignored) {
+            }
+          }
+        });
+  }
+
+  private void unbindLumaSyncServiceSafe() {
+    if (appContext != null && serviceBound) {
+      serviceBound = false;
+      try {
+        appContext.unbindService(serviceConnection);
+      } catch (Throwable ignored) {
+      }
+    }
+  }
+
+  private void initUdpOnReadbackThread() {
+    try {
+      loopbackAddr = InetAddress.getByName("127.0.0.1");
+      udpSocket = new DatagramSocket();
+    } catch (Throwable ignored) {
+    }
+  }
+
+  private void sendStopPacketOnReadbackThread() {
+    try {
+      if (udpSocket == null) {
+        initUdpOnReadbackThread();
+      }
+      if (udpSocket != null && loopbackAddr != null) {
+        DatagramPacket pkt = new DatagramPacket(stopBuf, stopBuf.length, loopbackAddr, LOOPBACK_PORT);
+        udpSocket.send(pkt);
+      }
+    } catch (Throwable ignored) {
+    }
+  }
+
+  private void initDisplayGlOnThread() {
+    eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+    if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+      throw new IllegalStateException("eglGetDisplay failed");
+    }
+    int[] vers = new int[2];
+    if (!EGL14.eglInitialize(eglDisplay, vers, 0, vers, 1)) {
+      throw new IllegalStateException("eglInitialize failed");
+    }
+
+    int[] attribs =
+        new int[] {
+          EGL14.EGL_RED_SIZE, 8,
+          EGL14.EGL_GREEN_SIZE, 8,
+          EGL14.EGL_BLUE_SIZE, 8,
+          EGL14.EGL_ALPHA_SIZE, 8,
+          EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+          EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT | EGL14.EGL_PBUFFER_BIT,
+          EGL14.EGL_NONE
+        };
+    EGLConfig[] configs = new EGLConfig[1];
+    int[] num = new int[1];
+    if (!EGL14.eglChooseConfig(eglDisplay, attribs, 0, configs, 0, 1, num, 0) || num[0] <= 0) {
+      throw new IllegalStateException("No EGLConfig");
+    }
+    eglConfig = configs[0];
+
+    displayContext =
+        EGL14.eglCreateContext(
+            eglDisplay,
+            eglConfig,
+            EGL14.EGL_NO_CONTEXT,
+            new int[] {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE},
+            0);
+    if (displayContext == EGL14.EGL_NO_CONTEXT) {
+      throw new IllegalStateException("eglCreateContext failed");
+    }
+
+    displayPbuffer =
+        EGL14.eglCreatePbufferSurface(
+            eglDisplay,
+            eglConfig,
+            new int[] {EGL14.EGL_WIDTH, 16, EGL14.EGL_HEIGHT, 16, EGL14.EGL_NONE},
+            0);
+    if (!EGL14.eglMakeCurrent(eglDisplay, displayPbuffer, displayPbuffer, displayContext)) {
+      throw new IllegalStateException("eglMakeCurrent failed");
+    }
+
+    program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER);
+    aPosLoc = GLES20.glGetAttribLocation(program, "aPosition");
+    aTexLoc = GLES20.glGetAttribLocation(program, "aTexCoord");
+    uTexMatrixLoc = GLES20.glGetUniformLocation(program, "uTexMatrix");
+
+    int[] tex = new int[1];
+    GLES20.glGenTextures(1, tex, 0);
+    oesTexId = tex[0];
+    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
+    GLES20.glTexParameteri(
+        GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+    GLES20.glTexParameteri(
+        GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+    GLES20.glTexParameteri(
+        GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+    GLES20.glTexParameteri(
+        GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+
+    GLES20.glGenTextures(2, sharedTexIds, 0);
+    GLES20.glGenFramebuffers(2, displayFboIds, 0);
+    for (int i = 0; i < 2; i++) {
+      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sharedTexIds[i]);
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+      GLES20.glTexParameteri(
+          GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+      GLES20.glTexParameteri(
+          GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+      GLES20.glTexImage2D(
+          GLES20.GL_TEXTURE_2D,
+          0,
+          GLES20.GL_RGBA,
+          SAMPLE_W,
+          SAMPLE_H,
+          0,
+          GLES20.GL_RGBA,
+          GLES20.GL_UNSIGNED_BYTE,
+          null);
+
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[i]);
+      GLES20.glFramebufferTexture2D(
+          GLES20.GL_FRAMEBUFFER,
+          GLES20.GL_COLOR_ATTACHMENT0,
+          GLES20.GL_TEXTURE_2D,
+          sharedTexIds[i],
+          0);
+      if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+          != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+        throw new IllegalStateException("Display FBO incomplete");
+      }
+    }
+    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+    GLES20.glFlush();
+
+    surfaceTexture = new SurfaceTexture(oesTexId);
+    surfaceTexture.setOnFrameAvailableListener(
+        new SurfaceTexture.OnFrameAvailableListener() {
+          @Override
+          public void onFrameAvailable(SurfaceTexture st) {
+            renderNextFrameOnGlThread();
+          }
+        },
+        displayHandler);
+    decoderInputSurface = new Surface(surfaceTexture);
+  }
+
+  private void initReadbackGlOnThread() {
+    readbackContext =
+        EGL14.eglCreateContext(
+            eglDisplay,
+            eglConfig,
+            displayContext,
+            new int[] {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE},
+            0);
+    if (readbackContext == EGL14.EGL_NO_CONTEXT) {
+      throw new IllegalStateException("readback context failed");
+    }
+    readbackPbuffer =
+        EGL14.eglCreatePbufferSurface(
+            eglDisplay,
+            eglConfig,
+            new int[] {EGL14.EGL_WIDTH, SAMPLE_W, EGL14.EGL_HEIGHT, SAMPLE_H, EGL14.EGL_NONE},
+            0);
+    if (!EGL14.eglMakeCurrent(eglDisplay, readbackPbuffer, readbackPbuffer, readbackContext)) {
+      throw new IllegalStateException("readback makeCurrent failed");
+    }
+
+    GLES20.glGenFramebuffers(2, readbackFboIds, 0);
+    for (int i = 0; i < 2; i++) {
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, readbackFboIds[i]);
+      GLES20.glFramebufferTexture2D(
+          GLES20.GL_FRAMEBUFFER,
+          GLES20.GL_COLOR_ATTACHMENT0,
+          GLES20.GL_TEXTURE_2D,
+          sharedTexIds[i],
+          0);
+      if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+          != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+        throw new IllegalStateException("Readback FBO incomplete");
+      }
+    }
+    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+  }
+
+  private void attachWindowSurfaceOnGlThread(Surface outputSurface) {
+    if (released || eglDisplay == EGL14.EGL_NO_DISPLAY || eglConfig == null) {
+      return;
+    }
+    destroyWindowSurfaceOnGlThread();
+    if (outputSurface == null || !outputSurface.isValid()) {
+      return;
+    }
+    try {
+      windowSurface =
+          EGL14.eglCreateWindowSurface(
+              eglDisplay, eglConfig, outputSurface, new int[] {EGL14.EGL_NONE}, 0);
+      if (windowSurface != EGL14.EGL_NO_SURFACE) {
+        EGL14.eglMakeCurrent(eglDisplay, windowSurface, windowSurface, displayContext);
+        EGL14.eglSwapInterval(eglDisplay, 0);
+      }
+    } catch (Throwable t) {
+      windowSurface = EGL14.EGL_NO_SURFACE;
+    }
+  }
+
+  private void destroyWindowSurfaceOnGlThread() {
+    if (windowSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+      try {
+        EGL14.eglMakeCurrent(
+            eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+        EGL14.eglDestroySurface(eglDisplay, windowSurface);
+      } catch (Throwable ignored) {
+      }
+      windowSurface = EGL14.EGL_NO_SURFACE;
+    }
+  }
+
+  private void renderNextFrameOnGlThread() {
+    if (released || surfaceTexture == null) {
+      return;
+    }
+    EGLSurface activeSurface =
+        windowSurface != EGL14.EGL_NO_SURFACE ? windowSurface : displayPbuffer;
+    if (activeSurface == EGL14.EGL_NO_SURFACE) {
+      return;
+    }
+    if (!activeSurface.equals(EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW))) {
+      if (!EGL14.eglMakeCurrent(eglDisplay, activeSurface, activeSurface, displayContext)) {
+        return;
+      }
+    }
+
+    try {
+      surfaceTexture.updateTexImage();
+    } catch (Throwable t) {
+      return;
+    }
+    surfaceTexture.getTransformMatrix(texMatrix);
+
+    // PASS 1: Full-resolution video display blit with exact hardware timestamp
+    if (windowSurface != EGL14.EGL_NO_SURFACE) {
+      surfaceDims[0] = 0;
+      surfaceDims[1] = 0;
+      EGL14.eglQuerySurface(eglDisplay, windowSurface, EGL14.EGL_WIDTH, surfaceDims, 0);
+      EGL14.eglQuerySurface(eglDisplay, windowSurface, EGL14.EGL_HEIGHT, surfaceDims, 1);
+      int w = surfaceDims[0] > 0 ? surfaceDims[0] : 1920;
+      int h = surfaceDims[1] > 0 ? surfaceDims[1] : 1080;
+
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+      GLES20.glViewport(0, 0, w, h);
+      drawOesQuad(displayTexCoords);
+      try {
+        EGLExt.eglPresentationTimeANDROID(
+            eglDisplay, windowSurface, surfaceTexture.getTimestamp());
+      } catch (Throwable ignored) {
+      }
+      EGL14.eglSwapBuffers(eglDisplay, windowSurface);
+    }
+
+    // PASS 2 (~38 Hz): Downscale to 32x18 ping-pong FBO & hand off glReadPixels + UDP send to Thread 2
+    long now = SystemClock.uptimeMillis();
+    if (now - lastSampleMs >= MIN_SAMPLE_INTERVAL_MS && !readbackBusy.get()) {
+      lastSampleMs = now;
+      final int slot = writeSlot;
+      writeSlot = 1 - writeSlot;
+
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[slot]);
+      GLES20.glViewport(0, 0, SAMPLE_W, SAMPLE_H);
+      drawOesQuad(sampleTexCoords);
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+
+      if (readbackReady) {
+        GLES20.glFlush();
+        if (readbackBusy.compareAndSet(false, true)) {
+          readbackHandler.post(
+              new Runnable() {
+                @Override
+                public void run() {
+                  performAsyncReadbackAndSend(slot);
+                }
+              });
+        }
+      } else {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[slot]);
+        readBuf.rewind();
+        GLES20.glReadPixels(
+            0, 0, SAMPLE_W, SAMPLE_H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        transmitSampleBytes();
+      }
+    }
+  }
+
+  private void performAsyncReadbackAndSend(int slot) {
+    try {
+      if (released || !readbackReady) {
+        return;
+      }
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, readbackFboIds[slot]);
+      readBuf.rewind();
+      GLES20.glReadPixels(
+          0, 0, SAMPLE_W, SAMPLE_H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf);
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+      transmitSampleBytes();
+    } finally {
+      readbackBusy.set(false);
+    }
+  }
+
+  private void transmitSampleBytes() {
+    try {
+      readBuf.rewind();
+      readBuf.get(udpBuf, HEADER_BYTES, PIXEL_BYTES);
+      udpBuf[5] = (byte) (isHdrVideo ? 1 : 0);
+      if (udpSocket == null) {
+        initUdpOnReadbackThread();
+      }
+      if (udpSocket != null && loopbackAddr != null) {
+        DatagramPacket pkt = new DatagramPacket(udpBuf, PACKET_BYTES, loopbackAddr, LOOPBACK_PORT);
+        udpSocket.send(pkt);
+      }
+    } catch (Throwable ignored) {
+    }
+  }
+
+  private void drawOesQuad(FloatBuffer texCoords) {
+    GLES20.glUseProgram(program);
+    GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
+    GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0);
+
+    GLES20.glEnableVertexAttribArray(aPosLoc);
+    GLES20.glVertexAttribPointer(aPosLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices);
+
+    GLES20.glEnableVertexAttribArray(aTexLoc);
+    GLES20.glVertexAttribPointer(aTexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords);
+
+    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+    GLES20.glDisableVertexAttribArray(aPosLoc);
+    GLES20.glDisableVertexAttribArray(aTexLoc);
+  }
+
+  private static int createProgram(String vsSrc, String fsSrc) {
+    int vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSrc);
+    int fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSrc);
+    int prog = GLES20.glCreateProgram();
+    GLES20.glAttachShader(prog, vs);
+    GLES20.glAttachShader(prog, fs);
+    GLES20.glLinkProgram(prog);
+    int[] status = new int[1];
+    GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, status, 0);
+    GLES20.glDeleteShader(vs);
+    GLES20.glDeleteShader(fs);
+    if (status[0] != GLES20.GL_TRUE) {
+      throw new IllegalStateException("Program link failed");
+    }
+    return prog;
+  }
+
+  private static int compileShader(int type, String src) {
+    int sh = GLES20.glCreateShader(type);
+    GLES20.glShaderSource(sh, src);
+    GLES20.glCompileShader(sh);
+    int[] status = new int[1];
+    GLES20.glGetShaderiv(sh, GLES20.GL_COMPILE_STATUS, status, 0);
+    if (status[0] != GLES20.GL_TRUE) {
+      throw new IllegalStateException("Shader compile failed");
+    }
+    return sh;
+  }
+
+  private static FloatBuffer createFloatBuffer(float[] vals) {
+    ByteBuffer bb = ByteBuffer.allocateDirect(vals.length * 4).order(ByteOrder.nativeOrder());
+    FloatBuffer fb = bb.asFloatBuffer();
+    fb.put(vals);
+    fb.position(0);
+    return fb;
+  }
+}

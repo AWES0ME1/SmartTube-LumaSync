@@ -1,0 +1,7 @@
+SmartTubeSrc/
+dist/
+*.apk
+*.jks
+*.keystore
+keystore.properties
+__pycache__/
