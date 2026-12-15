@@ -220,6 +220,237 @@ def patch_build_gradle_ndk_optional(smarttube_dir: Path) -> None:
             print(f"[+] Updated buildToolsVersion -> 34.0.0 in {const_file}")
 
 
+def patch_cross_package_backup_migration(smarttube_dir: Path) -> None:
+    # 1. Declare MANAGE_EXTERNAL_STORAGE in common AndroidManifest.xml so Android 11-14
+    #    allows reading /sdcard/Android/media/org.smarttube.stable and /sdcard/Documents/SmartTubeBackup
+    common_manifest = smarttube_dir / "common" / "src" / "main" / "AndroidManifest.xml"
+    mtext = common_manifest.read_text(encoding="utf-8")
+    if "MANAGE_EXTERNAL_STORAGE" not in mtext:
+        mtext = must_replace(
+            mtext,
+            '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>',
+            '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>\n'
+            '    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>',
+            "common manifest MANAGE_EXTERNAL_STORAGE",
+        )
+        common_manifest.write_text(mtext, encoding="utf-8")
+        print(f"[+] Added MANAGE_EXTERNAL_STORAGE to {common_manifest}")
+
+    # 2. Patch BackupAndRestoreManager.java to discover sibling SmartTube backups across Android 11-14 folders
+    backup_mgr = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "misc"
+        / "BackupAndRestoreManager.java"
+    )
+    btext = backup_mgr.read_text(encoding="utf-8")
+    if "LUMASYNC_CROSS_FLAVOR_BACKUP" not in btext:
+        old_init = """        // Fallback dirs: in case multiple app flavors installed
+        for (File appDir : appDirs) {
+            File backupDir = createBackupDir(appDir);
+            if (!mBackupDirs.contains(backupDir)) {
+                mBackupDirs.add(backupDir);
+            }
+        }
+    }"""
+        new_init = """        // Fallback dirs: in case multiple app flavors installed
+        for (File appDir : appDirs) {
+            File backupDir = createBackupDir(appDir);
+            if (!mBackupDirs.contains(backupDir)) {
+                mBackupDirs.add(backupDir);
+            }
+        }
+
+        // LUMASYNC_CROSS_FLAVOR_BACKUP: Scan sibling SmartTube media & legacy folders directly
+        File sdRoot = Environment.getExternalStorageDirectory();
+        for (String pkg : Utils.KNOWN_PACKAGES) {
+            if (pkg.equals(mContext.getPackageName())) {
+                continue;
+            }
+            if (sdRoot != null) {
+                File siblingMediaBackup = createBackupDir(new File(sdRoot, "Android/media/" + pkg + "/data/" + pkg));
+                if (!mBackupDirs.contains(siblingMediaBackup)) {
+                    mBackupDirs.add(siblingMediaBackup);
+                }
+                File siblingLegacyBackup = createBackupDir(new File(sdRoot, "data/" + pkg));
+                if (!mBackupDirs.contains(siblingLegacyBackup)) {
+                    mBackupDirs.add(siblingLegacyBackup);
+                }
+            }
+            File localUnpackedBackup = createBackupDir(new File(externalDir, "data/" + pkg));
+            if (!mBackupDirs.contains(localUnpackedBackup)) {
+                mBackupDirs.add(localUnpackedBackup);
+            }
+        }
+    }"""
+        btext = must_replace(btext, old_init, new_init, "BackupAndRestoreManager.initBackupDirs")
+
+        btext = must_replace(
+            btext,
+            "        fixFileNames(mSharedPrefsDir);\n",
+            '        fixFileNames(mSharedPrefsDir);\n'
+            '        FileHelpers.stringToFile(backupName, new File(mFilesDir, ".lumasync_migrated"));\n',
+            "BackupAndRestoreManager.restoreData marker",
+        )
+
+        btext = must_replace(
+            btext,
+            "            if (backupDir.exists()) {\n                names.add(parentFile.getName());\n            }",
+            "            if (backupDir.exists() && !names.contains(parentFile.getName())) {\n"
+            "                names.add(parentFile.getName());\n"
+            "            }",
+            "BackupAndRestoreManager.getBackupNames dedup",
+        )
+
+        old_unpack = """    private void unpackBackupZip() {
+        File[] files = FileHelpers.getExternalMediaDirectory(mContext).listFiles();
+        if (files != null) {
+            for (File file : files) {
+                if (file.getName().endsWith(".zip")) {
+                    mHelper.unpackTempZip(file);
+                    // More than one zip file
+                    //break;
+                }
+            }
+        }
+    }"""
+        new_unpack = """    private void unpackBackupZip() {
+        File mediaDir = FileHelpers.getExternalMediaDirectory(mContext);
+        if (mediaDir != null) {
+            File[] files = mediaDir.listFiles();
+            if (files != null) {
+                for (File file : files) {
+                    if (file.getName().endsWith(".zip")) {
+                        mHelper.unpackTempZip(file);
+                    }
+                }
+            }
+            File docsBackupDir = new File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                    BackupAndRestoreHelper.BACKUP_FOLDER_NAME
+            );
+            File[] docZips = docsBackupDir.listFiles();
+            if (docZips != null) {
+                for (File docZip : docZips) {
+                    String zname = docZip.getName();
+                    if (!zname.endsWith(".zip") || zname.startsWith(mContext.getPackageName())) {
+                        continue;
+                    }
+                    String ownerPkg = null;
+                    for (String pkg : Utils.KNOWN_PACKAGES) {
+                        if (zname.startsWith(pkg)) {
+                            ownerPkg = pkg;
+                            break;
+                        }
+                    }
+                    if (ownerPkg != null && getBackupCheck(ownerPkg) == null) {
+                        File tempCopy = new File(mediaDir, "import_" + zname);
+                        FileHelpers.copy(docZip, tempCopy);
+                        mHelper.unpackTempZip(tempCopy);
+                    }
+                }
+            }
+        }
+        mBackupDirs.clear();
+    }
+
+    public String findUnmigratedSiblingBackup() {
+        if (new File(mFilesDir, ".lumasync_migrated").exists()) {
+            return null;
+        }
+        if (hasAccessOnlyToAppFolders()) {
+            unpackBackupZip();
+        }
+        for (String name : getBackupNames()) {
+            if (!name.equals(mContext.getPackageName())) {
+                File dir = getBackupCheck(name);
+                if (dir != null && !FileHelpers.isEmpty(new File(dir, SHARED_PREFS_SUBDIR))) {
+                    return name;
+                }
+            }
+        }
+        return null;
+    }
+
+    public void markMigrationPromptDismissed() {
+        FileHelpers.stringToFile("dismissed", new File(mFilesDir, ".lumasync_migrated"));
+    }"""
+        btext = must_replace(btext, old_unpack, new_unpack, "BackupAndRestoreManager.unpackBackupZip")
+        backup_mgr.write_text(btext, encoding="utf-8")
+        print(f"[+] Patched cross-flavor backup discovery in {backup_mgr}")
+
+    # 3. Patch BrowsePresenter.java to prompt 1-click login & settings import when an unmigrated backup is detected
+    browse_pres = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "app"
+        / "presenters"
+        / "BrowsePresenter.java"
+    )
+    ptext = browse_pres.read_text(encoding="utf-8")
+    if "LUMASYNC_MIGRATION_PATCHED" not in ptext:
+        old_resumed = """    @Override
+    public void onViewResumed() {
+        super.onViewResumed();
+
+        refreshIfNeeded();
+    }"""
+        new_resumed = """    // LUMASYNC_MIGRATION_PATCHED
+    private boolean mLumaMigrationPromptShown;
+
+    @Override
+    public void onViewResumed() {
+        super.onViewResumed();
+
+        refreshIfNeeded();
+        checkLumaSiblingMigration();
+    }
+
+    private void checkLumaSiblingMigration() {
+        if (mLumaMigrationPromptShown || getView() == null || getContext() == null) {
+            return;
+        }
+        List<Account> accounts = getSignInService() != null ? getSignInService().getAccounts() : null;
+        if (accounts != null && !accounts.isEmpty()) {
+            return;
+        }
+        final com.liskovsoft.smartyoutubetv2.common.misc.BackupAndRestoreManager backupManager =
+                new com.liskovsoft.smartyoutubetv2.common.misc.BackupAndRestoreManager(getContext());
+        final String sibling = backupManager.findUnmigratedSiblingBackup();
+        if (sibling != null) {
+            mLumaMigrationPromptShown = true;
+            Utils.postDelayed(() -> {
+                if (getView() == null || getContext() == null) {
+                    return;
+                }
+                com.liskovsoft.smartyoutubetv2.common.utils.AppDialogUtil.showConfirmationDialog(
+                        getContext(),
+                        "Import login & settings from " + sibling + "?",
+                        () -> backupManager.checkPermAndRestore(sibling),
+                        backupManager::markMigrationPromptDismissed
+                );
+            }, 900);
+        }
+    }"""
+        ptext = must_replace(ptext, old_resumed, new_resumed, "BrowsePresenter.onViewResumed migration hook")
+        browse_pres.write_text(ptext, encoding="utf-8")
+        print(f"[+] Patched 1-click sibling migration prompt in {browse_pres}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Apply LumaSync 38 Hz Direct Bridge patch to SmartTube")
     parser.add_argument("--smarttube-dir", required=True, help="Path to SmartTube source root")
@@ -236,6 +467,7 @@ def main() -> int:
     patch_simple_exoplayer(smarttube_dir, patch_dir)
     patch_app_branding_and_ota(smarttube_dir, args.github_repo)
     patch_build_gradle_ndk_optional(smarttube_dir)
+    patch_cross_package_backup_migration(smarttube_dir)
     print("[SUCCESS] SmartTube LumaSync patch applied cleanly.")
     return 0
 
