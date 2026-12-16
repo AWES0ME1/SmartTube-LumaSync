@@ -2,8 +2,10 @@ package com.google.android.exoplayer2;
 
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
+import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.graphics.SurfaceTexture;
@@ -52,7 +54,7 @@ public final class LumaSyncVideoBridge {
   private static final int HEADER_BYTES = 16;
   private static final int PACKET_BYTES = HEADER_BYTES + PIXEL_BYTES;
   private static final int LOOPBACK_PORT = 21100;
-  private static final long MIN_SAMPLE_INTERVAL_MS = 26L; // ~38 Hz
+  private static final long MIN_SAMPLE_INTERVAL_MS = 30L; // ~33 Hz GPU sample -> 40 Hz DTLS glide
 
   private static final byte CMD_FRAME = 1;
   private static final byte CMD_STOP = 2;
@@ -94,6 +96,9 @@ public final class LumaSyncVideoBridge {
   private EGLSurface windowSurface = EGL14.EGL_NO_SURFACE;
   private EGLSurface displayPbuffer = EGL14.EGL_NO_SURFACE;
   private final int[] surfaceDims = new int[2];
+  private int cachedSurfaceW = 0;
+  private int cachedSurfaceH = 0;
+  private int surfaceQueryCountdown = 0;
 
   private int program;
   private int oesTexId;
@@ -104,6 +109,7 @@ public final class LumaSyncVideoBridge {
   private final int[] sharedTexIds = new int[2];
   private final int[] displayFboIds = new int[2];
   private int writeSlot = 0;
+  private boolean hasCompletedSlot = false;
 
   private EGLContext readbackContext = EGL14.EGL_NO_CONTEXT;
   private EGLSurface readbackPbuffer = EGL14.EGL_NO_SURFACE;
@@ -117,6 +123,8 @@ public final class LumaSyncVideoBridge {
   private final byte[] stopBuf = new byte[HEADER_BYTES];
   private DatagramSocket udpSocket;
   private InetAddress loopbackAddr;
+  private DatagramPacket framePacket;
+  private DatagramPacket stopPacket;
 
   private SurfaceTexture surfaceTexture;
   private volatile Surface decoderInputSurface;
@@ -125,6 +133,7 @@ public final class LumaSyncVideoBridge {
   private volatile boolean released = false;
   private volatile boolean isHdrVideo = false;
   private volatile boolean serviceBound = false;
+  private volatile boolean wasFullscreenSampling = false;
 
   private final float[] texMatrix = new float[16];
   private final FloatBuffer quadVertices =
@@ -149,7 +158,7 @@ public final class LumaSyncVideoBridge {
 
   public LumaSyncVideoBridge(Context context, boolean hasDrmSessionManager) {
     this.appContext = context != null ? context.getApplicationContext() : null;
-    this.bypassForDrm = hasDrmSessionManager;
+    this.bypassForDrm = hasDrmSessionManager || isNonFullscreenActivityContext(context);
 
     udpBuf[0] = 'L';
     udpBuf[1] = 'U';
@@ -166,6 +175,23 @@ public final class LumaSyncVideoBridge {
     stopBuf[2] = 'M';
     stopBuf[3] = 'A';
     stopBuf[4] = CMD_STOP;
+  }
+
+  private static boolean isNonFullscreenActivityContext(Context ctx) {
+    if (ctx == null) {
+      return false;
+    }
+    Context c = ctx;
+    int depth = 0;
+    while (c instanceof ContextWrapper && !(c instanceof Activity) && depth++ < 12) {
+      c = ((ContextWrapper) c).getBaseContext();
+    }
+    if (c instanceof Activity) {
+      String clsName = c.getClass().getName();
+      // Only sync fullscreen PlaybackActivity; never sync EmbedPlayerView thumbnail previews on menus
+      return !clsName.endsWith("PlaybackActivity");
+    }
+    return false;
   }
 
   public boolean isDecoderSurface(Surface candidate) {
@@ -544,6 +570,8 @@ public final class LumaSyncVideoBridge {
     try {
       loopbackAddr = InetAddress.getByName("127.0.0.1");
       udpSocket = new DatagramSocket();
+      framePacket = new DatagramPacket(udpBuf, PACKET_BYTES, loopbackAddr, LOOPBACK_PORT);
+      stopPacket = new DatagramPacket(stopBuf, stopBuf.length, loopbackAddr, LOOPBACK_PORT);
     } catch (Throwable ignored) {
     }
   }
@@ -553,9 +581,8 @@ public final class LumaSyncVideoBridge {
       if (udpSocket == null) {
         initUdpOnReadbackThread();
       }
-      if (udpSocket != null && loopbackAddr != null) {
-        DatagramPacket pkt = new DatagramPacket(stopBuf, stopBuf.length, loopbackAddr, LOOPBACK_PORT);
-        udpSocket.send(pkt);
+      if (udpSocket != null && stopPacket != null) {
+        udpSocket.send(stopPacket);
       }
     } catch (Throwable ignored) {
     }
@@ -727,10 +754,16 @@ public final class LumaSyncVideoBridge {
               eglDisplay, eglConfig, outputSurface, new int[] {EGL14.EGL_NONE}, 0);
       if (windowSurface != EGL14.EGL_NO_SURFACE) {
         EGL14.eglMakeCurrent(eglDisplay, windowSurface, windowSurface, displayContext);
-        EGL14.eglSwapInterval(eglDisplay, 0);
+        EGL14.eglSwapInterval(eglDisplay, 1);
+        queryAndCacheSurfaceDimensions();
+        surfaceQueryCountdown = 60;
+        hasCompletedSlot = false;
       }
     } catch (Throwable t) {
       windowSurface = EGL14.EGL_NO_SURFACE;
+      cachedSurfaceW = 0;
+      cachedSurfaceH = 0;
+      hasCompletedSlot = false;
     }
   }
 
@@ -743,6 +776,23 @@ public final class LumaSyncVideoBridge {
       } catch (Throwable ignored) {
       }
       windowSurface = EGL14.EGL_NO_SURFACE;
+      cachedSurfaceW = 0;
+      cachedSurfaceH = 0;
+      hasCompletedSlot = false;
+    }
+  }
+
+  private void queryAndCacheSurfaceDimensions() {
+    if (windowSurface == EGL14.EGL_NO_SURFACE || eglDisplay == EGL14.EGL_NO_DISPLAY) {
+      return;
+    }
+    surfaceDims[0] = 0;
+    surfaceDims[1] = 0;
+    EGL14.eglQuerySurface(eglDisplay, windowSurface, EGL14.EGL_WIDTH, surfaceDims, 0);
+    EGL14.eglQuerySurface(eglDisplay, windowSurface, EGL14.EGL_HEIGHT, surfaceDims, 1);
+    if (surfaceDims[0] > 0 && surfaceDims[1] > 0) {
+      cachedSurfaceW = surfaceDims[0];
+      cachedSurfaceH = surfaceDims[1];
     }
   }
 
@@ -769,13 +819,15 @@ public final class LumaSyncVideoBridge {
     surfaceTexture.getTransformMatrix(texMatrix);
 
     // PASS 1: Full-resolution video display blit with exact hardware timestamp
+    int renderedMaxDim = 0;
     if (windowSurface != EGL14.EGL_NO_SURFACE) {
-      surfaceDims[0] = 0;
-      surfaceDims[1] = 0;
-      EGL14.eglQuerySurface(eglDisplay, windowSurface, EGL14.EGL_WIDTH, surfaceDims, 0);
-      EGL14.eglQuerySurface(eglDisplay, windowSurface, EGL14.EGL_HEIGHT, surfaceDims, 1);
-      int w = surfaceDims[0] > 0 ? surfaceDims[0] : 1920;
-      int h = surfaceDims[1] > 0 ? surfaceDims[1] : 1080;
+      if (cachedSurfaceW <= 0 || cachedSurfaceH <= 0 || --surfaceQueryCountdown <= 0) {
+        queryAndCacheSurfaceDimensions();
+        surfaceQueryCountdown = 60;
+      }
+      int w = cachedSurfaceW > 0 ? cachedSurfaceW : 1920;
+      int h = cachedSurfaceH > 0 ? cachedSurfaceH : 1080;
+      renderedMaxDim = Math.max(w, h);
 
       GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
       GLES20.glViewport(0, 0, w, h);
@@ -788,31 +840,47 @@ public final class LumaSyncVideoBridge {
       EGL14.eglSwapBuffers(eglDisplay, windowSurface);
     }
 
-    // PASS 2 (~38 Hz): Downscale to 32x18 ping-pong FBO & hand off glReadPixels + UDP send to Thread 2
+    // Ignore detached surfaces and small PiP / embedded preview windows (< 960px wide)
+    boolean isFullscreenNow = windowSurface != EGL14.EGL_NO_SURFACE && renderedMaxDim >= 960;
+    if (!isFullscreenNow) {
+      if (wasFullscreenSampling) {
+        wasFullscreenSampling = false;
+        notifyStop();
+      }
+      return;
+    }
+    wasFullscreenSampling = true;
+
+    // PASS 2 (~33 Hz): True 1-frame-delayed ping-pong FBO readback!
+    // Render current frame into writeSlot while Thread 2 reads prevSlot (whose Mali GPU job
+    // completed ~30ms ago), completely eliminating synchronous GPU pipeline stalls!
     long now = SystemClock.uptimeMillis();
     if (now - lastSampleMs >= MIN_SAMPLE_INTERVAL_MS && !readbackBusy.get()) {
       lastSampleMs = now;
-      final int slot = writeSlot;
-      writeSlot = 1 - writeSlot;
+      final int currentWriteSlot = writeSlot;
+      final int completedReadSlot = 1 - currentWriteSlot;
+      final boolean canReadPrevious = hasCompletedSlot;
+      writeSlot = completedReadSlot;
+      hasCompletedSlot = true;
 
-      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[slot]);
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[currentWriteSlot]);
       GLES20.glViewport(0, 0, SAMPLE_W, SAMPLE_H);
       drawOesQuad(sampleTexCoords);
       GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
 
       if (readbackReady) {
         GLES20.glFlush();
-        if (readbackBusy.compareAndSet(false, true)) {
+        if (canReadPrevious && readbackBusy.compareAndSet(false, true)) {
           readbackHandler.post(
               new Runnable() {
                 @Override
                 public void run() {
-                  performAsyncReadbackAndSend(slot);
+                  performAsyncReadbackAndSend(completedReadSlot);
                 }
               });
         }
-      } else {
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[slot]);
+      } else if (canReadPrevious) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[completedReadSlot]);
         readBuf.rewind();
         GLES20.glReadPixels(
             0, 0, SAMPLE_W, SAMPLE_H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf);
@@ -846,9 +914,9 @@ public final class LumaSyncVideoBridge {
       if (udpSocket == null) {
         initUdpOnReadbackThread();
       }
-      if (udpSocket != null && loopbackAddr != null) {
-        DatagramPacket pkt = new DatagramPacket(udpBuf, PACKET_BYTES, loopbackAddr, LOOPBACK_PORT);
-        udpSocket.send(pkt);
+      if (udpSocket != null && framePacket != null) {
+        framePacket.setLength(PACKET_BYTES);
+        udpSocket.send(framePacket);
       }
     } catch (Throwable ignored) {
     }

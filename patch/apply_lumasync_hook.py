@@ -410,7 +410,7 @@ def patch_cross_package_backup_migration(smarttube_dir: Path) -> None:
         refreshIfNeeded();
     }"""
         new_resumed = """    // LUMASYNC_MIGRATION_PATCHED
-    private boolean mLumaMigrationPromptShown;
+    private static volatile boolean sLumaMigrationCheckedOnce;
 
     @Override
     public void onViewResumed() {
@@ -421,34 +421,286 @@ def patch_cross_package_backup_migration(smarttube_dir: Path) -> None:
     }
 
     private void checkLumaSiblingMigration() {
-        if (mLumaMigrationPromptShown || getView() == null || getContext() == null) {
+        if (sLumaMigrationCheckedOnce || getView() == null || getContext() == null) {
             return;
         }
-        List<Account> accounts = getSignInService() != null ? getSignInService().getAccounts() : null;
-        if (accounts != null && !accounts.isEmpty()) {
-            return;
-        }
-        final com.liskovsoft.smartyoutubetv2.common.misc.BackupAndRestoreManager backupManager =
-                new com.liskovsoft.smartyoutubetv2.common.misc.BackupAndRestoreManager(getContext());
-        final String sibling = backupManager.findUnmigratedSiblingBackup();
-        if (sibling != null) {
-            mLumaMigrationPromptShown = true;
-            Utils.postDelayed(() -> {
-                if (getView() == null || getContext() == null) {
+        sLumaMigrationCheckedOnce = true;
+        final android.content.Context appCtx = getContext().getApplicationContext();
+        new Thread(() -> {
+            try {
+                List<Account> accounts = getSignInService() != null ? getSignInService().getAccounts() : null;
+                if (accounts != null && !accounts.isEmpty()) {
                     return;
                 }
-                com.liskovsoft.smartyoutubetv2.common.utils.AppDialogUtil.showConfirmationDialog(
-                        getContext(),
-                        "Import login & settings from " + sibling + "?",
-                        () -> backupManager.checkPermAndRestore(sibling),
-                        backupManager::markMigrationPromptDismissed
-                );
-            }, 900);
-        }
+                final com.liskovsoft.smartyoutubetv2.common.misc.BackupAndRestoreManager backupManager =
+                        new com.liskovsoft.smartyoutubetv2.common.misc.BackupAndRestoreManager(appCtx);
+                final String sibling = backupManager.findUnmigratedSiblingBackup();
+                if (sibling != null) {
+                    Utils.postDelayed(() -> {
+                        if (getView() == null || getContext() == null) {
+                            return;
+                        }
+                        com.liskovsoft.smartyoutubetv2.common.misc.BackupAndRestoreManager uiMgr =
+                                new com.liskovsoft.smartyoutubetv2.common.misc.BackupAndRestoreManager(getContext());
+                        com.liskovsoft.smartyoutubetv2.common.utils.AppDialogUtil.showConfirmationDialog(
+                                getContext(),
+                                "Import login & settings from " + sibling + "?",
+                                () -> uiMgr.checkPermAndRestore(sibling),
+                                uiMgr::markMigrationPromptDismissed
+                        );
+                    }, 900);
+                }
+            } catch (Throwable ignored) {
+            }
+        }, "LumaMigrationCheck").start();
     }"""
         ptext = must_replace(ptext, old_resumed, new_resumed, "BrowsePresenter.onViewResumed migration hook")
         browse_pres.write_text(ptext, encoding="utf-8")
         print(f"[+] Patched 1-click sibling migration prompt in {browse_pres}")
+
+
+def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
+    # 1. Fix 4K/4K60 SABR buffer starvation in ExoPlayerInitializer.java:
+    #    Upstream left targetBufferBytes unset (~13 MB video cap from 1080p era) for BUFFER_LOW,
+    #    BUFFER_MEDIUM (default!), and BUFFER_HIGH, causing ExoPlayer to stop loading after a single
+    #    4-second 4K60 VP9 segment (~16-24 MB) and sit idle for 5-7s until rebuffering!
+    exo_init = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "exoplayer"
+        / "other"
+        / "ExoPlayerInitializer.java"
+    )
+    etext = exo_init.read_text(encoding="utf-8")
+    if "LUMASYNC_4K_BUFFER_FIX" not in etext:
+        old_buf = """        // Default values
+        int minBufferMs = 30_000;
+        int maxBufferMs = 30_000;
+        int bufferForPlaybackMs = 2_500;
+        int bufferForPlaybackAfterRebufferMs = 5_000;
+
+        switch (mPlayerData.getVideoBufferType()) {
+            case PlayerData.BUFFER_HIGHEST:
+                minBufferMs = 50_000;
+                maxBufferMs = 100_000;
+                // Infinite buffer works awfully on live streams. Constant stuttering.
+                //maxBufferMs = 36_000_000; // technical infinity, recommended here a very high number, the max will be based on setTargetBufferBytes() value
+                baseBuilder
+                        .setTargetBufferBytes(mMaxBufferBytes);
+                baseBuilder.setBackBuffer(minBufferMs, true);
+                break;
+            case PlayerData.BUFFER_HIGH:
+                minBufferMs = 50_000;
+                maxBufferMs = 50_000;
+                baseBuilder.setBackBuffer(minBufferMs, true);
+                break;
+            case PlayerData.BUFFER_MEDIUM:
+                //minBufferMs = 30_000;
+                //maxBufferMs = 30_000;
+                break;
+            case PlayerData.BUFFER_LOW:
+                minBufferMs = 5_000; // LIVE fix
+                maxBufferMs = 5_000; // LIVE fix
+                //bufferForPlaybackMs = 1_000;
+                //bufferForPlaybackAfterRebufferMs = 1_000;
+                break;
+        }"""
+        new_buf = """        // LUMASYNC_4K_BUFFER_FIX: Raise targetBufferBytes above ExoPlayer's 13MB 1080p default so
+        // 4K/4K60 VP9 & AV1 SABR streams buffer a full 25-45s ahead instead of stalling after 1 segment!
+        int minBufferMs = 30_000;
+        int maxBufferMs = 45_000;
+        int bufferForPlaybackMs = 1_500;
+        int bufferForPlaybackAfterRebufferMs = 3_000;
+        int mediumBytes = Math.max(mMaxBufferBytes / 2, 96 * 1024 * 1024);
+        int highBytes = Math.max((mMaxBufferBytes * 3) / 4, 136 * 1024 * 1024);
+        int highestBytes = Math.max(mMaxBufferBytes, 160 * 1024 * 1024);
+
+        switch (mPlayerData.getVideoBufferType()) {
+            case PlayerData.BUFFER_HIGHEST:
+                minBufferMs = 50_000;
+                maxBufferMs = 100_000;
+                baseBuilder.setTargetBufferBytes(highestBytes);
+                baseBuilder.setBackBuffer(30_000, true);
+                break;
+            case PlayerData.BUFFER_HIGH:
+                minBufferMs = 45_000;
+                maxBufferMs = 75_000;
+                baseBuilder.setTargetBufferBytes(highBytes);
+                baseBuilder.setBackBuffer(25_000, true);
+                break;
+            case PlayerData.BUFFER_MEDIUM:
+            default:
+                baseBuilder.setTargetBufferBytes(mediumBytes);
+                break;
+            case PlayerData.BUFFER_LOW:
+                minBufferMs = 8_000;
+                maxBufferMs = 16_000;
+                baseBuilder.setTargetBufferBytes(36 * 1024 * 1024);
+                break;
+        }"""
+        etext = must_replace(etext, old_buf, new_buf, "ExoPlayerInitializer 4K buffer fix")
+        exo_init.write_text(etext, encoding="utf-8")
+        print(f"[+] Patched 4K60 SABR targetBufferBytes in {exo_init}")
+
+    # 2. Silence unconditional Log.d / Log.i String.format + Protobuf reflection spam in release builds
+    my_log = (
+        smarttube_dir
+        / "SharedModules"
+        / "sharedutils"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "sharedutils"
+        / "mylogger"
+        / "Log.java"
+    )
+    ltext = my_log.read_text(encoding="utf-8")
+    if "LUMASYNC_QUIET_LOG" not in ltext:
+        old_log_di = """    public static void d(String tag, Object msg, Object... formatArgs) {
+        sLogger.d(tag, formatMsg(msg, formatArgs));
+    }
+
+    public static void i(String tag, Object msg, Object... formatArgs) {
+        sLogger.i(tag, formatMsg(msg, formatArgs));
+    }"""
+        new_log_di = """    // LUMASYNC_QUIET_LOG: Skip 400+/sec String.format + Protobuf reflection toString() + logd IPC in SystemLogger
+    public static void d(String tag, Object msg, Object... formatArgs) {
+        if (sLogger instanceof SystemLogger) {
+            return;
+        }
+        sLogger.d(tag, formatMsg(msg, formatArgs));
+    }
+
+    public static void i(String tag, Object msg, Object... formatArgs) {
+        if (sLogger instanceof SystemLogger) {
+            return;
+        }
+        sLogger.i(tag, formatMsg(msg, formatArgs));
+    }"""
+        ltext = must_replace(ltext, old_log_di, new_log_di, "Log.d/i SystemLogger fast-path")
+        my_log.write_text(ltext, encoding="utf-8")
+        print(f"[+] Silenced SABR/UI debug log & reflection spam in {my_log}")
+
+    # 3. Re-enable Glide RAM LruBitmapPool & disk cache for menu thumbnails/icons (fixes menu navigation lag!)
+    view_util = (
+        smarttube_dir
+        / "smarttubetv"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "tv"
+        / "util"
+        / "ViewUtil.java"
+    )
+    vtext = view_util.read_text(encoding="utf-8")
+    if "LUMASYNC_GLIDE_RAM_CACHE" not in vtext:
+        old_glide = """    public static RequestOptions glideOptions() {
+        return new RequestOptions()
+                .diskCacheStrategy(DiskCacheStrategy.NONE) // ensure start animation from beginning
+                .skipMemoryCache(true); // ensure start animation from beginning
+    }"""
+        new_glide = """    // LUMASYNC_GLIDE_RAM_CACHE: Keep menu thumbnails, channel avatars & sidebar icons in RAM & disk cache!
+    private static final RequestOptions CACHED_GLIDE_OPTIONS = new RequestOptions()
+            .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
+            .skipMemoryCache(false);
+
+    public static RequestOptions glideOptions() {
+        return CACHED_GLIDE_OPTIONS;
+    }"""
+        vtext = must_replace(vtext, old_glide, new_glide, "ViewUtil.glideOptions RAM cache")
+        view_util.write_text(vtext, encoding="utf-8")
+        print(f"[+] Enabled Glide RAM & disk bitmap cache in {view_util}")
+
+    complex_img = (
+        smarttube_dir
+        / "smarttubetv"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "tv"
+        / "ui"
+        / "widgets"
+        / "complexcardview"
+        / "ComplexImageView.java"
+    )
+    citext = complex_img.read_text(encoding="utf-8")
+    if "LUMASYNC_ANIM_PREVIEW_NOCACHE" not in citext:
+        citext = must_replace(
+            citext,
+            "                    .apply(ViewUtil.glideOptions())",
+            "                    // LUMASYNC_ANIM_PREVIEW_NOCACHE\n"
+            "                    .diskCacheStrategy(com.bumptech.glide.load.engine.DiskCacheStrategy.DATA)\n"
+            "                    .skipMemoryCache(true)",
+            "ComplexImageView animated WebP restart",
+        )
+        complex_img.write_text(citext, encoding="utf-8")
+        print(f"[+] Preserved animated WebP frame-0 restart in {complex_img}")
+
+    card_pres = (
+        smarttube_dir
+        / "smarttubetv"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "tv"
+        / "presenter"
+        / "VideoCardPresenter.java"
+    )
+    cptext = card_pres.read_text(encoding="utf-8")
+    if "LUMASYNC_FAST_CARD_BITMAP" not in cptext:
+        cptext = must_replace(
+            cptext,
+            "        Glide.with(context)\n                //.asBitmap() // disable animation (webp, gif)",
+            "        // LUMASYNC_FAST_CARD_BITMAP\n        Glide.with(context)\n                .asBitmap()",
+            "VideoCardPresenter.asBitmap",
+        )
+        cptext = must_replace(
+            cptext,
+            "                .error(\n"
+            "                    // Updated thumbnail url not found\n"
+            "                    Glide.with(context)\n"
+            "                        .load(video.cardImageUrl) // always working",
+            "                .error(\n"
+            "                    // Updated thumbnail url not found\n"
+            "                    Glide.with(context)\n"
+            "                        .asBitmap()\n"
+            "                        .load(video.cardImageUrl) // always working",
+            "VideoCardPresenter fallback .asBitmap",
+        )
+        cptext = must_replace(
+            cptext,
+            "                .diskCacheStrategy(VERSION.SDK_INT > 21 ? DiskCacheStrategy.ALL : DiskCacheStrategy.NONE)\n"
+            "                .listener(mErrorListener)",
+            "                .diskCacheStrategy(VERSION.SDK_INT > 21 ? DiskCacheStrategy.RESOURCE : DiskCacheStrategy.NONE)\n"
+            "                .listener(mErrorListener2)",
+            "VideoCardPresenter DiskCacheStrategy.RESOURCE + mErrorListener2",
+        )
+        cptext = must_replace(
+            cptext,
+            "                        .listener(mErrorListener)",
+            "                        .listener(mErrorListener2)",
+            "VideoCardPresenter fallback mErrorListener2",
+        )
+        card_pres.write_text(cptext, encoding="utf-8")
+        print(f"[+] Optimized static bitmap & resized disk cache in {card_pres}")
 
 
 def main() -> int:
@@ -468,6 +720,7 @@ def main() -> int:
     patch_app_branding_and_ota(smarttube_dir, args.github_repo)
     patch_build_gradle_ndk_optional(smarttube_dir)
     patch_cross_package_backup_migration(smarttube_dir)
+    patch_performance_and_4k_buffering(smarttube_dir)
     print("[SUCCESS] SmartTube LumaSync patch applied cleanly.")
     return 0
 
