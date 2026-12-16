@@ -9,7 +9,7 @@ on:
       force_rebuild:
         description: 'Rebuild even if latest upstream tag is already published'
         required: false
-        default: 'false'
+        default: false
         type: boolean
 
 permissions:
@@ -52,15 +52,23 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Android SDK 34
-        if: steps.check.outputs.should_build == 'true'
-        uses: android-actions/setup-android@v3
-
-      - name: Install required Android SDK platforms & build-tools
+      - name: Set up Android SDK 34 & build-tools
         if: steps.check.outputs.should_build == 'true'
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "build-tools;30.0.3"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+
+          if [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "build-tools;30.0.3"
 
       - name: Clone official yuliskov/SmartTube at ${{ steps.check.outputs.upstream_tag }}
         if: steps.check.outputs.should_build == 'true'
