@@ -236,6 +236,17 @@ def patch_cross_package_backup_migration(smarttube_dir: Path) -> None:
         common_manifest.write_text(mtext, encoding="utf-8")
         print(f"[+] Added MANAGE_EXTERNAL_STORAGE to {common_manifest}")
 
+    if "com.goldenaspens.lumasync" not in mtext:
+        mtext = must_replace(
+            mtext,
+            '        <package android:name="com.google.android.youtube.tv" />',
+            '        <package android:name="com.google.android.youtube.tv" />\n'
+            '        <package android:name="com.goldenaspens.lumasync" />',
+            "common manifest queries LumaSync",
+        )
+        common_manifest.write_text(mtext, encoding="utf-8")
+        print(f"[+] Added com.goldenaspens.lumasync to <queries> in {common_manifest}")
+
     # 2. Patch BackupAndRestoreManager.java to discover sibling SmartTube backups across Android 11-14 folders
     backup_mgr = (
         smarttube_dir

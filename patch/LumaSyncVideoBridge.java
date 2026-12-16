@@ -132,7 +132,9 @@ public final class LumaSyncVideoBridge {
   private volatile boolean glFailed = false;
   private volatile boolean released = false;
   private volatile boolean isHdrVideo = false;
-  private volatile boolean serviceBound = false;
+  private volatile boolean serviceBindRegistered = false;
+  private volatile boolean serviceLiveConnected = false;
+  private volatile long lastBindAttemptMs = 0L;
   private volatile boolean wasFullscreenSampling = false;
 
   private final float[] texMatrix = new float[16];
@@ -148,11 +150,20 @@ public final class LumaSyncVideoBridge {
   private final ServiceConnection serviceConnection =
       new ServiceConnection() {
         @Override
-        public void onServiceConnected(ComponentName name, IBinder service) {}
+        public void onServiceConnected(ComponentName name, IBinder service) {
+          serviceLiveConnected = true;
+        }
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
-          serviceBound = false;
+          serviceLiveConnected = false;
+          unbindLumaSyncServiceSafe();
+        }
+
+        @Override
+        public void onBindingDied(ComponentName name) {
+          serviceLiveConnected = false;
+          unbindLumaSyncServiceSafe();
         }
       };
 
@@ -281,6 +292,7 @@ public final class LumaSyncVideoBridge {
       Thread.currentThread().interrupt();
     }
     notifyStop();
+    unbindLumaSyncServiceSafe();
   }
 
   public void notifyStop() {
@@ -528,37 +540,51 @@ public final class LumaSyncVideoBridge {
   }
 
   private void ensureLumaSyncServiceBoundAsync() {
-    if (appContext == null || serviceBound || readbackHandler == null) {
+    if (appContext == null || serviceLiveConnected || readbackHandler == null) {
       return;
     }
     readbackHandler.post(
         new Runnable() {
           @Override
           public void run() {
-            if (serviceBound || released || appContext == null) {
-              return;
-            }
-            try {
-              Intent intent = new Intent(LUMASYNC_ACTION);
-              intent.setComponent(new ComponentName(LUMASYNC_PKG, LUMASYNC_SVC));
-              try {
-                appContext.startService(intent);
-              } catch (Throwable ignored) {
-              }
-              serviceBound =
-                  appContext.bindService(
-                      intent,
-                      serviceConnection,
-                      Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
-            } catch (Throwable ignored) {
-            }
+            ensureLumaSyncServiceBoundOnThread();
           }
         });
   }
 
-  private void unbindLumaSyncServiceSafe() {
-    if (appContext != null && serviceBound) {
-      serviceBound = false;
+  private synchronized void ensureLumaSyncServiceBoundOnThread() {
+    if (serviceLiveConnected || released || appContext == null) {
+      return;
+    }
+    long now = SystemClock.uptimeMillis();
+    if (now - lastBindAttemptMs < 1200L) {
+      return;
+    }
+    lastBindAttemptMs = now;
+    if (serviceBindRegistered) {
+      try {
+        appContext.unbindService(serviceConnection);
+      } catch (Throwable ignored) {
+      }
+      serviceBindRegistered = false;
+    }
+    try {
+      Intent intent = new Intent(LUMASYNC_ACTION);
+      intent.setComponent(new ComponentName(LUMASYNC_PKG, LUMASYNC_SVC));
+      serviceBindRegistered =
+          appContext.bindService(
+              intent,
+              serviceConnection,
+              Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
+    } catch (Throwable ignored) {
+      serviceBindRegistered = false;
+    }
+  }
+
+  private synchronized void unbindLumaSyncServiceSafe() {
+    serviceLiveConnected = false;
+    if (appContext != null && serviceBindRegistered) {
+      serviceBindRegistered = false;
       try {
         appContext.unbindService(serviceConnection);
       } catch (Throwable ignored) {
@@ -908,6 +934,9 @@ public final class LumaSyncVideoBridge {
 
   private void transmitSampleBytes() {
     try {
+      if (!serviceLiveConnected) {
+        ensureLumaSyncServiceBoundOnThread();
+      }
       readBuf.rewind();
       readBuf.get(udpBuf, HEADER_BYTES, PIXEL_BYTES);
       udpBuf[5] = (byte) (isHdrVideo ? 1 : 0);
