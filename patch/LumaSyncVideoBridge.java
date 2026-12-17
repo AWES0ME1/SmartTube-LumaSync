@@ -31,6 +31,7 @@ import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -54,7 +55,13 @@ public final class LumaSyncVideoBridge {
   private static final int HEADER_BYTES = 16;
   private static final int PACKET_BYTES = HEADER_BYTES + PIXEL_BYTES;
   private static final int LOOPBACK_PORT = 21100;
-  private static final long MIN_SAMPLE_INTERVAL_MS = 42L; // ~24 Hz GPU sample (matches Stremio) -> 40 Hz XYB DTLS glide
+  private static final long MIN_SAMPLE_INTERVAL_MS = 45L; // ~22 Hz GPU sample -> 40 Hz XYB DTLS glide
+  private static final long MAX_BRIDGE_EARLY_RELEASE_US = 48_000L; // Keep decoder pool fed while gating 1 frame per updateTexImage()
+  private static final long MAX_MAILBOX_HOLD_NS = 18_000_000L; // 18ms safety cap while awaiting GL updateTexImage()
+
+  private static final CopyOnWriteArrayList<LumaSyncVideoBridge> ACTIVE_BRIDGES =
+      new CopyOnWriteArrayList<>();
+  private static volatile LumaSyncVideoBridge sFastBridge;
 
   private static final byte CMD_FRAME = 1;
   private static final byte CMD_STOP = 2;
@@ -146,6 +153,33 @@ public final class LumaSyncVideoBridge {
       createFloatBuffer(new float[] {0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f});
 
   private long lastSampleMs = 0L;
+  private long lastRenderedTimestampNs = Long.MIN_VALUE;
+  private boolean hasRenderedValidTimestamp = false;
+  private volatile boolean frameQueuedAwaitGl = false;
+  private volatile long frameQueuedNanoTime = 0L;
+  private final AtomicBoolean renderScheduled = new AtomicBoolean(false);
+  private volatile boolean moreFramesAvailable = false;
+  private volatile int pendingReadbackSlot = 0;
+
+  private final Runnable drainFramesRunnable =
+      new Runnable() {
+        @Override
+        public void run() {
+          renderScheduled.set(false);
+          while (moreFramesAvailable && !released) {
+            moreFramesAvailable = false;
+            renderNextFrameOnGlThread();
+          }
+        }
+      };
+
+  private final Runnable asyncReadbackRunnable =
+      new Runnable() {
+        @Override
+        public void run() {
+          performAsyncReadbackAndSend(pendingReadbackSlot);
+        }
+      };
 
   private final ServiceConnection serviceConnection =
       new ServiceConnection() {
@@ -208,6 +242,51 @@ public final class LumaSyncVideoBridge {
   public boolean isDecoderSurface(Surface candidate) {
     Surface dec = decoderInputSurface;
     return candidate != null && dec != null && candidate == dec;
+  }
+
+  private static LumaSyncVideoBridge findBridgeForSurface(Surface surface) {
+    if (surface == null) {
+      return null;
+    }
+    LumaSyncVideoBridge fast = sFastBridge;
+    if (fast != null && !fast.released && fast.decoderInputSurface == surface) {
+      return fast;
+    }
+    for (int i = 0, n = ACTIVE_BRIDGES.size(); i < n; i++) {
+      LumaSyncVideoBridge b = ACTIVE_BRIDGES.get(i);
+      if (b != null && !b.released && b.decoderInputSurface == surface) {
+        sFastBridge = b;
+        return b;
+      }
+    }
+    return null;
+  }
+
+  public static boolean isBridgeSurface(Surface surface) {
+    return findBridgeForSurface(surface) != null;
+  }
+
+  public static boolean shouldHoldFrameForBridge(Surface surface, long earlyUs) {
+    LumaSyncVideoBridge bridge = findBridgeForSurface(surface);
+    if (bridge == null) {
+      return false;
+    }
+    if (earlyUs >= MAX_BRIDGE_EARLY_RELEASE_US) {
+      return true;
+    }
+    if (bridge.frameQueuedAwaitGl
+        && (System.nanoTime() - bridge.frameQueuedNanoTime) < MAX_MAILBOX_HOLD_NS) {
+      return true;
+    }
+    return false;
+  }
+
+  public static void onFrameReleasedToBridge(Surface surface) {
+    LumaSyncVideoBridge bridge = findBridgeForSurface(surface);
+    if (bridge != null) {
+      bridge.frameQueuedNanoTime = System.nanoTime();
+      bridge.frameQueuedAwaitGl = true;
+    }
   }
 
   public void onVideoFormatChanged(Format format) {
@@ -312,6 +391,11 @@ public final class LumaSyncVideoBridge {
       return;
     }
     released = true;
+    frameQueuedAwaitGl = false;
+    ACTIVE_BRIDGES.remove(this);
+    if (sFastBridge == this) {
+      sFastBridge = null;
+    }
 
     unbindLumaSyncServiceSafe();
 
@@ -478,7 +562,7 @@ public final class LumaSyncVideoBridge {
       return false;
     }
 
-    displayThread = new HandlerThread("LumaSTVideoGL", Process.THREAD_PRIORITY_DISPLAY);
+    displayThread = new HandlerThread("LumaSTVideoGL", Process.THREAD_PRIORITY_URGENT_DISPLAY);
     displayThread.start();
     displayHandler = new Handler(displayThread.getLooper());
 
@@ -536,6 +620,8 @@ public final class LumaSyncVideoBridge {
     }
 
     glInitialized = true;
+    ACTIVE_BRIDGES.addIfAbsent(this);
+    sFastBridge = this;
     return true;
   }
 
@@ -721,7 +807,10 @@ public final class LumaSyncVideoBridge {
         new SurfaceTexture.OnFrameAvailableListener() {
           @Override
           public void onFrameAvailable(SurfaceTexture st) {
-            renderNextFrameOnGlThread();
+            moreFramesAvailable = true;
+            if (renderScheduled.compareAndSet(false, true)) {
+              displayHandler.post(drainFramesRunnable);
+            }
           }
         },
         displayHandler);
@@ -782,8 +871,10 @@ public final class LumaSyncVideoBridge {
         EGL14.eglMakeCurrent(eglDisplay, windowSurface, windowSurface, displayContext);
         EGL14.eglSwapInterval(eglDisplay, 1);
         queryAndCacheSurfaceDimensions();
-        surfaceQueryCountdown = 60;
+        surfaceQueryCountdown = 120;
         hasCompletedSlot = false;
+        hasRenderedValidTimestamp = false;
+        frameQueuedAwaitGl = false;
       }
     } catch (Throwable t) {
       windowSurface = EGL14.EGL_NO_SURFACE;
@@ -840,70 +931,88 @@ public final class LumaSyncVideoBridge {
     try {
       surfaceTexture.updateTexImage();
     } catch (Throwable t) {
+      frameQueuedAwaitGl = false;
+      return;
+    } finally {
+      frameQueuedAwaitGl = false;
+    }
+
+    long frameTimestampNs = surfaceTexture.getTimestamp();
+    if (hasRenderedValidTimestamp
+        && frameTimestampNs != 0L
+        && frameTimestampNs == lastRenderedTimestampNs) {
       return;
     }
+    if (frameTimestampNs != 0L) {
+      lastRenderedTimestampNs = frameTimestampNs;
+      hasRenderedValidTimestamp = true;
+    }
+
     surfaceTexture.getTransformMatrix(texMatrix);
 
-    // PASS 1: Full-resolution video display blit with exact hardware timestamp
+    int w = 1920;
+    int h = 1080;
     int renderedMaxDim = 0;
-    if (windowSurface != EGL14.EGL_NO_SURFACE) {
+    boolean hasWindow = windowSurface != EGL14.EGL_NO_SURFACE;
+    if (hasWindow) {
       if (cachedSurfaceW <= 0 || cachedSurfaceH <= 0 || --surfaceQueryCountdown <= 0) {
         queryAndCacheSurfaceDimensions();
-        surfaceQueryCountdown = 60;
+        surfaceQueryCountdown = 120;
       }
-      int w = cachedSurfaceW > 0 ? cachedSurfaceW : 1920;
-      int h = cachedSurfaceH > 0 ? cachedSurfaceH : 1080;
+      w = cachedSurfaceW > 0 ? cachedSurfaceW : 1920;
+      h = cachedSurfaceH > 0 ? cachedSurfaceH : 1080;
       renderedMaxDim = Math.max(w, h);
-
-      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-      GLES20.glViewport(0, 0, w, h);
-      drawOesQuad(displayTexCoords);
-      try {
-        EGLExt.eglPresentationTimeANDROID(
-            eglDisplay, windowSurface, surfaceTexture.getTimestamp());
-      } catch (Throwable ignored) {
-      }
-      EGL14.eglSwapBuffers(eglDisplay, windowSurface);
     }
 
-    // Ignore detached surfaces and small PiP / embedded preview windows (< 960px wide)
-    boolean isFullscreenNow = windowSurface != EGL14.EGL_NO_SURFACE && renderedMaxDim >= 960;
-    if (!isFullscreenNow) {
-      if (wasFullscreenSampling) {
-        wasFullscreenSampling = false;
-        notifyStop();
-      }
-      return;
+    boolean isFullscreenNow = hasWindow && renderedMaxDim >= 960;
+    if (!isFullscreenNow && wasFullscreenSampling) {
+      wasFullscreenSampling = false;
+      notifyStop();
+    } else if (isFullscreenNow) {
+      wasFullscreenSampling = true;
     }
-    wasFullscreenSampling = true;
 
-    // PASS 2 (~33 Hz): True 1-frame-delayed ping-pong FBO readback!
-    // Render current frame into writeSlot while Thread 2 reads prevSlot (whose Mali GPU job
-    // completed ~30ms ago), completely eliminating synchronous GPU pipeline stalls!
+    // Render tiny 32x18 Hue FBO BEFORE windowSurface swap so eglSwapBuffers flushes both jobs
+    // in a single Mali-G31 command batch without a second glFlush() kernel ioctl!
     long now = SystemClock.uptimeMillis();
-    if (now - lastSampleMs >= MIN_SAMPLE_INTERVAL_MS && !readbackBusy.get()) {
+    boolean didSampleThisFrame = false;
+    int completedReadSlot = 0;
+    boolean canReadPrevious = false;
+    if (isFullscreenNow
+        && now - lastSampleMs >= MIN_SAMPLE_INTERVAL_MS
+        && !readbackBusy.get()) {
       lastSampleMs = now;
+      didSampleThisFrame = true;
       final int currentWriteSlot = writeSlot;
-      final int completedReadSlot = 1 - currentWriteSlot;
-      final boolean canReadPrevious = hasCompletedSlot;
+      completedReadSlot = 1 - currentWriteSlot;
+      canReadPrevious = hasCompletedSlot;
       writeSlot = completedReadSlot;
       hasCompletedSlot = true;
 
       GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[currentWriteSlot]);
       GLES20.glViewport(0, 0, SAMPLE_W, SAMPLE_H);
       drawOesQuad(sampleTexCoords);
-      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+    }
 
+    // Full-resolution video display blit onto SurfaceView HWC layer in FIFO queue mode (swapInterval 1)
+    if (hasWindow) {
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+      GLES20.glViewport(0, 0, w, h);
+      drawOesQuad(displayTexCoords);
+      if (frameTimestampNs > 0L) {
+        try {
+          EGLExt.eglPresentationTimeANDROID(eglDisplay, windowSurface, frameTimestampNs);
+        } catch (Throwable ignored) {
+        }
+      }
+      EGL14.eglSwapBuffers(eglDisplay, windowSurface);
+    }
+
+    if (didSampleThisFrame) {
       if (readbackReady) {
-        GLES20.glFlush();
         if (canReadPrevious && readbackBusy.compareAndSet(false, true)) {
-          readbackHandler.post(
-              new Runnable() {
-                @Override
-                public void run() {
-                  performAsyncReadbackAndSend(completedReadSlot);
-                }
-              });
+          pendingReadbackSlot = completedReadSlot;
+          readbackHandler.post(asyncReadbackRunnable);
         }
       } else if (canReadPrevious) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[completedReadSlot]);

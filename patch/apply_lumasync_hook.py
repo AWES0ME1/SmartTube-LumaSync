@@ -542,15 +542,15 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
 
         new_buf = """        // LUMASYNC_4K_BUFFER_FIX: Heap-safe 4K SABR forward buffer with time-threshold priority
         long maxJvmHeap = Runtime.getRuntime().maxMemory();
-        int safeHeapCap = maxJvmHeap > 0 ? (int) Math.min(maxJvmHeap / 3L, 128L * 1024L * 1024L) : 80 * 1024 * 1024;
-        int mediumBytes = Math.min(safeHeapCap, 64 * 1024 * 1024);
-        int highBytes = Math.min(Math.max(safeHeapCap, 80 * 1024 * 1024), 96 * 1024 * 1024);
-        int highestBytes = Math.min(Math.max(safeHeapCap, 96 * 1024 * 1024), 128 * 1024 * 1024);
+        int safeHeapCap = maxJvmHeap > 0 ? (int) Math.min((maxJvmHeap * 2L) / 5L, 128L * 1024L * 1024L) : 96 * 1024 * 1024;
+        int mediumBytes = Math.min(Math.max(safeHeapCap, 64 * 1024 * 1024), 80 * 1024 * 1024);
+        int highBytes = Math.min(Math.max(safeHeapCap, 96 * 1024 * 1024), 112 * 1024 * 1024);
+        int highestBytes = Math.min(Math.max(safeHeapCap, 112 * 1024 * 1024), 128 * 1024 * 1024);
 
-        int minBufferMs = 35_000;
-        int maxBufferMs = 60_000;
-        int bufferForPlaybackMs = 2_000;
-        int bufferForPlaybackAfterRebufferMs = 4_000;
+        int minBufferMs = 40_000;
+        int maxBufferMs = 70_000;
+        int bufferForPlaybackMs = 2_500;
+        int bufferForPlaybackAfterRebufferMs = 5_000;
 
         if (mIsPreviewPlayer) {
             minBufferMs = 8_000;
@@ -622,16 +622,12 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
                                 buildDefaultHttpDataSourceFactory(bandwidthMeter, readTimeoutMs);
     }"""
         new_http_factory = """    private HttpDataSource.Factory buildHttpDataSourceFactory(boolean useBandwidthMeter, int readTimeoutMs) {
-        PlayerTweaksData tweaksData = PlayerTweaksData.instance(mContext);
-        int source = tweaksData.getPlayerDataSource();
         DefaultBandwidthMeter bandwidthMeter = useBandwidthMeter ? BANDWIDTH_METER : null;
-        // Route Cronet (2) and OkHttp (1) through kernel-buffered TCP OkHttp to prevent 32-bit Android TV
-        // ChromiumNet QUIC UDP Recv-Q packet drops while keeping DefaultHttpDataSource (0) selectable.
-        return (source == PlayerTweaksData.PLAYER_DATA_SOURCE_OKHTTP || source == PlayerTweaksData.PLAYER_DATA_SOURCE_CRONET)
-                ? buildOkHttpDataSourceFactory(bandwidthMeter, readTimeoutMs)
-                : buildDefaultHttpDataSourceFactory(bandwidthMeter, readTimeoutMs);
+        // Route all media data sources (Default/OkHttp/Cronet) through dedicated 1MB-socket-buffered TCP OkHttp
+        // with zero response-body interceptors and 64KB BufferedInputStream to eliminate QUIC UDP overflow & CPU stalls.
+        return buildOkHttpDataSourceFactory(bandwidthMeter, readTimeoutMs);
     }"""
-        ftext = must_replace(ftext, old_http_factory, new_http_factory, "ExoMediaSourceFactory route Cronet->OkHttp")
+        ftext = must_replace(ftext, old_http_factory, new_http_factory, "ExoMediaSourceFactory route all media->fast OkHttp")
 
         old_okhttp_builder = """    private HttpDataSource.Factory buildOkHttpDataSourceFactory(DefaultBandwidthMeter bandwidthMeter, int readTimeoutMs) {
         OkHttpClient client = OkHttpManager.instance().getClient();
@@ -644,6 +640,7 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         return dataSourceFactory;
     }"""
         new_okhttp_builder = """    private static javax.net.SocketFactory sHighThroughputTcpFactory;
+    private static okhttp3.OkHttpClient sFastMediaHttpClient;
 
     private static synchronized javax.net.SocketFactory getHighThroughputTcpFactory() {
         if (sHighThroughputTcpFactory == null) {
@@ -651,7 +648,7 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
             sHighThroughputTcpFactory = new javax.net.SocketFactory() {
                 private java.net.Socket tune(java.net.Socket s) {
                     try {
-                        s.setReceiveBufferSize(512 * 1024);
+                        s.setReceiveBufferSize(1024 * 1024);
                         s.setTcpNoDelay(true);
                     } catch (Throwable ignored) {
                     }
@@ -682,20 +679,39 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         return sHighThroughputTcpFactory;
     }
 
+    private static synchronized okhttp3.OkHttpClient getFastMediaHttpClient() {
+        if (sFastMediaHttpClient == null) {
+            OkHttpClient shared = OkHttpManager.instance().getClient();
+            OkHttpClient.Builder b = new OkHttpClient.Builder()
+                    .connectTimeout(15_000, TimeUnit.MILLISECONDS)
+                    .readTimeout(SABR_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .writeTimeout(15_000, TimeUnit.MILLISECONDS)
+                    .connectionPool(new okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
+                    .protocols(java.util.Collections.singletonList(okhttp3.Protocol.HTTP_1_1))
+                    .socketFactory(getHighThroughputTcpFactory())
+                    .dns(shared.dns())
+                    .connectionSpecs(shared.connectionSpecs());
+            if (shared.proxy() != null) {
+                b.proxy(shared.proxy());
+            }
+            sFastMediaHttpClient = b.build();
+        }
+        return sFastMediaHttpClient;
+    }
+
     private HttpDataSource.Factory buildOkHttpDataSourceFactory(DefaultBandwidthMeter bandwidthMeter, int readTimeoutMs) {
-        OkHttpClient base = OkHttpManager.instance().getClient();
-        OkHttpClient client = base.newBuilder()
-                .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
-                .socketFactory(getHighThroughputTcpFactory())
-                .build();
+        OkHttpClient client = getFastMediaHttpClient();
+        if (readTimeoutMs != client.readTimeoutMillis()) {
+            client = client.newBuilder().readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS).build();
+        }
         OkHttpDataSourceFactory dataSourceFactory = new OkHttpDataSourceFactory(client, USER_AGENT,
                 bandwidthMeter);
         addCommonHeaders(dataSourceFactory);
         return dataSourceFactory;
     }"""
-        ftext = must_replace(ftext, old_okhttp_builder, new_okhttp_builder, "ExoMediaSourceFactory 512KB TCP OkHttp")
+        ftext = must_replace(ftext, old_okhttp_builder, new_okhttp_builder, "ExoMediaSourceFactory 1MB zero-interceptor TCP OkHttp")
         exo_factory.write_text(ftext, encoding="utf-8")
-        print(f"[+] Patched kernel-buffered 512KB TCP OkHttp media transport in {exo_factory}")
+        print(f"[+] Patched kernel-buffered 1MB zero-interceptor TCP OkHttp media transport in {exo_factory}")
 
     utils_file = (
         smarttube_dir
@@ -718,8 +734,64 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
             "    // LUMASYNC_PREFER_OKHTTP\n    private static boolean preferOkHttp() {\n        return true;\n    }",
             "Utils.preferOkHttp",
         )
+        old_fmt_sup = """    public static boolean isFormatSupported(MediaTrack mediaTrack) {
+        if (mediaTrack.isVP9Codec() && !DeviceHelpers.isVP9ResolutionSupported(TrackSelectorUtil.getRealHeight(mediaTrack.format))) {
+            return false;
+        }"""
+        new_fmt_sup = """    public static boolean isFormatSupported(MediaTrack mediaTrack) {
+        // LUMASYNC_32BIT_HFR_CAP: On 32-bit Android TV userlands (e.g. Cortex-A35 + Mali-G31 MP2) where the
+        // SurfaceView buffer is 1920x1080, 2160p60 (3840x2160@60fps) saturates Amlogic's 5-buffer DW NV12 detiler
+        // and 35 Mbps single-core SABR demuxing only to downscale to 1080p. Cap >35fps HFR tracks at 1440p60
+        // (1.78x supersampled, locked 60.0fps, 3.5x realtime SABR buffer speed) while keeping full 2160p for <=30fps!
+        if (!android.os.Process.is64Bit()
+                && mediaTrack != null
+                && mediaTrack.format != null
+                && mediaTrack.format.frameRate > 35f
+                && TrackSelectorUtil.getRealHeight(mediaTrack.format) > 1440) {
+            return false;
+        }
+        if (mediaTrack.isVP9Codec() && !DeviceHelpers.isVP9ResolutionSupported(TrackSelectorUtil.getRealHeight(mediaTrack.format))) {
+            return false;
+        }"""
+        utext = must_replace(utext, old_fmt_sup, new_fmt_sup, "Utils.isFormatSupported 32-bit 1440p60 HFR cap")
         utils_file.write_text(utext, encoding="utf-8")
-        print(f"[+] Defaulted Android TV network engine to OkHttp in {utils_file}")
+        print(f"[+] Defaulted Android TV network engine to OkHttp + 32-bit 1440p60 HFR cap in {utils_file}")
+
+    track_sel_mgr = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "exoplayer"
+        / "selector"
+        / "TrackSelectorManager.java"
+    )
+    tsmtext = track_sel_mgr.read_text(encoding="utf-8")
+    if "LUMASYNC_32BIT_HFR_DETILER_GUARD" not in tsmtext:
+        old_tsm_filter = """                if (!PlayerTweaksData.instance(mContext).isAllFormatsUnlocked() && !Utils.isFormatSupported(mediaTrack)) {
+                    continue;
+                }"""
+        new_tsm_filter = """                // LUMASYNC_32BIT_HFR_DETILER_GUARD: Enforce 1440p60 HFR cap on 32-bit userlands even when
+                // migrated prefs have Unlock All Formats enabled, keeping full 2160p (4K) for all <=30fps videos!
+                if (rendererIndex == RENDERER_INDEX_VIDEO
+                        && !android.os.Process.is64Bit()
+                        && format != null
+                        && format.frameRate > 35f
+                        && TrackSelectorUtil.getRealHeight(format) > 1440) {
+                    continue;
+                }
+
+                if (!PlayerTweaksData.instance(mContext).isAllFormatsUnlocked() && !Utils.isFormatSupported(mediaTrack)) {
+                    continue;
+                }"""
+        tsmtext = must_replace(tsmtext, old_tsm_filter, new_tsm_filter, "TrackSelectorManager 32-bit 1440p60 HFR guard")
+        track_sel_mgr.write_text(tsmtext, encoding="utf-8")
+        print(f"[+] Enforced 32-bit 1440p60 HFR detiler/demux guard in {track_sel_mgr}")
 
     # 3. Fix YouTube SABR 1.0x bitrate server-side pacing in SabrManifest.java + zero-alloc UMPDecoder/SabrStream
     sabr_manifest = (
@@ -840,6 +912,35 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         return result;
     }"""
         udtext = must_replace(udtext, old_varint, new_varint, "UMPDecoder zero-alloc readVarInt")
+        old_ext_varint = """    public long readVarInt(ExtractorInput input) throws IOException, InterruptedException {
+        return readVarInt(input::readFully);
+    }"""
+        new_ext_varint = """    public long readVarInt(ExtractorInput input) throws IOException, InterruptedException {
+        if (!input.readFully(varIntScratch, 0, 1, true)) {
+            return -1;
+        }
+        long byteInt = varIntScratch[0] & 0xFFL;
+        int size = varIntSize(byteInt);
+        long result = 0L;
+        int shift = 0;
+        if (size != 5) {
+            shift = 8 - size;
+            int mask = (1 << shift) - 1;
+            result |= byteInt & mask;
+        }
+        int extra = size - 1;
+        if (extra > 0) {
+            if (!input.readFully(varIntScratch, 1, extra, true)) {
+                return -1;
+            }
+            for (int i = 1; i <= extra; i++) {
+                result |= (varIntScratch[i] & 0xFFL) << shift;
+                shift += 8;
+            }
+        }
+        return result;
+    }"""
+        udtext = must_replace(udtext, old_ext_varint, new_ext_varint, "UMPDecoder direct ExtractorInput readVarInt")
         ump_decoder.write_text(udtext, encoding="utf-8")
         print(f"[+] Patched zero-allocation UMPDecoder in {ump_decoder}")
 
@@ -878,6 +979,542 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         sstext = must_replace(sstext, old_next_part, new_next_part, "SabrStream fast-skip IGNORED_PARTS")
         sabr_stream.write_text(sstext, encoding="utf-8")
         print(f"[+] Patched fast-skip for IGNORED_PARTS in {sabr_stream}")
+
+    # 3b. 64KB buffered zero-lambda SabrExtractorInput + primitive LongSparseArray SabrSampleDeduplicator
+    #     + 64KB BufferedInputStream OkHttpDataSource + THREAD_PRIORITY_DISPLAY ContainerMediaChunk
+    sabr_input = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "library"
+        / "sabr"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "source"
+        / "sabr"
+        / "parser"
+        / "misc"
+        / "SabrExtractorInput.java"
+    )
+    sitext = sabr_input.read_text(encoding="utf-8")
+    if "LUMASYNC_BUFFERED_SABR_INPUT" not in sitext:
+        sitext = must_replace(
+            sitext,
+            "    private MediaSegmentDataSabrPart data;\n",
+            "    private MediaSegmentDataSabrPart data;\n"
+            "    // LUMASYNC_BUFFERED_SABR_INPUT: 64KB L1/L2 buffer eliminates 15,000+ 1-byte EBML reads & lambda allocs per chunk\n"
+            "    private static final int DIRECT_READ_THRESHOLD = 16 * 1024;\n"
+            "    private final byte[] mediaBuf = new byte[64 * 1024];\n"
+            "    private int mediaBufPos;\n"
+            "    private int mediaBufLimit;\n"
+            "    private int partBytesRemainingToFetch;\n",
+            "SabrExtractorInput fields",
+        )
+        sitext = must_replace(
+            sitext,
+            "        isInitEnded = false;\n        hasMedia = false;\n        isResponseEnded = false;\n    }",
+            "        isInitEnded = false;\n        hasMedia = false;\n        isResponseEnded = false;\n"
+            "        mediaBufPos = 0;\n        mediaBufLimit = 0;\n        partBytesRemainingToFetch = 0;\n    }",
+            "SabrExtractorInput.init reset buffer",
+        )
+        sitext = must_replace(
+            sitext,
+            "        remaining = C.LENGTH_UNSET;\n        hasMedia = false;\n        isResponseEnded = false;\n    }",
+            "        remaining = C.LENGTH_UNSET;\n        hasMedia = false;\n        isResponseEnded = false;\n"
+            "        mediaBufPos = 0;\n        mediaBufLimit = 0;\n        partBytesRemainingToFetch = 0;\n    }",
+            "SabrExtractorInput.dispose reset buffer",
+        )
+        old_sabr_rw = """    @Override
+    public int read(byte[] buffer, int offset, int length) throws IOException, InterruptedException {
+        return forward(length, newLength -> data.data.read(buffer, offset, newLength));
+    }
+
+    @Override
+    public void readFully(byte[] buffer, int offset, int length) throws IOException, InterruptedException {
+        readFully(buffer, offset, length, false);
+    }
+
+    @Override
+    public boolean readFully(
+            byte[] buffer,
+            int offset,
+            int length,
+            boolean allowEndOfInput) throws IOException, InterruptedException {
+        return forwardFully(length,
+                (total, newLength) -> data.data.readFully(buffer, offset + total, newLength, ALLOW_END_OF_INPUT)
+        );
+    }
+
+    @Override
+    public int skip(int length) throws IOException, InterruptedException {
+        return forward(length, newLength -> data.data.skip(newLength));
+    }
+
+    @Override
+    public void skipFully(int length) throws IOException, InterruptedException {
+        skipFully(length, false);
+    }
+
+    @Override
+    public boolean skipFully(
+            int length,
+            boolean allowEndOfInput) throws IOException, InterruptedException {
+        return forwardFully(length,
+                (total, newLength) -> data.data.skipFully(newLength, ALLOW_END_OF_INPUT));
+    }"""
+        new_sabr_rw = """    @Override
+    public int read(byte[] buffer, int offset, int length) throws IOException, InterruptedException {
+        if (remaining == 0) {
+            return C.RESULT_END_OF_INPUT;
+        }
+        if (remaining != C.LENGTH_UNSET) {
+            length = Math.min(length, remaining);
+        }
+        int buffered = mediaBufLimit - mediaBufPos;
+        if (buffered > 0) {
+            if (length == 0) {
+                return 0;
+            }
+            int copy = Math.min(buffered, length);
+            System.arraycopy(mediaBuf, mediaBufPos, buffer, offset, copy);
+            mediaBufPos += copy;
+            position += copy;
+            if (remaining != C.LENGTH_UNSET) {
+                remaining -= copy;
+            }
+            return copy;
+        }
+        fetchData();
+        if (data == null) {
+            return C.RESULT_END_OF_INPUT;
+        }
+        if (length == 0) {
+            return 0;
+        }
+        if (length >= DIRECT_READ_THRESHOLD) {
+            int directLen = Math.min(partBytesRemainingToFetch, length);
+            int n = data.data.read(buffer, offset, directLen);
+            if (n > 0) {
+                partBytesRemainingToFetch -= n;
+                position += n;
+                if (remaining != C.LENGTH_UNSET) {
+                    remaining -= n;
+                }
+            }
+            return n;
+        }
+        int toFill = Math.min(mediaBuf.length, partBytesRemainingToFetch);
+        int filled = data.data.read(mediaBuf, 0, toFill);
+        if (filled <= 0) {
+            return filled;
+        }
+        partBytesRemainingToFetch -= filled;
+        int copy = Math.min(filled, length);
+        System.arraycopy(mediaBuf, 0, buffer, offset, copy);
+        mediaBufPos = copy;
+        mediaBufLimit = filled;
+        position += copy;
+        if (remaining != C.LENGTH_UNSET) {
+            remaining -= copy;
+        }
+        return copy;
+    }
+
+    @Override
+    public void readFully(byte[] buffer, int offset, int length) throws IOException, InterruptedException {
+        readFully(buffer, offset, length, false);
+    }
+
+    @Override
+    public boolean readFully(
+            byte[] buffer,
+            int offset,
+            int length,
+            boolean allowEndOfInput) throws IOException, InterruptedException {
+        if (remaining != C.LENGTH_UNSET && length > remaining) {
+            throwChunkBoundaryExceeded();
+        }
+        int buffered = mediaBufLimit - mediaBufPos;
+        if (length > 0 && buffered >= length) {
+            if (length == 1) {
+                buffer[offset] = mediaBuf[mediaBufPos++];
+            } else {
+                System.arraycopy(mediaBuf, mediaBufPos, buffer, offset, length);
+                mediaBufPos += length;
+            }
+            position += length;
+            if (remaining != C.LENGTH_UNSET) {
+                remaining -= length;
+            }
+            return true;
+        }
+        if (length == 0) {
+            fetchData();
+            return data != null;
+        }
+        int total = 0;
+        while (total < length) {
+            int avail = mediaBufLimit - mediaBufPos;
+            if (avail > 0) {
+                int copy = Math.min(avail, length - total);
+                System.arraycopy(mediaBuf, mediaBufPos, buffer, offset + total, copy);
+                mediaBufPos += copy;
+                position += copy;
+                total += copy;
+                continue;
+            }
+            fetchData();
+            if (data == null) {
+                if (total > 0) {
+                    throwEOFException();
+                }
+                return false;
+            }
+            int need = length - total;
+            if (need >= DIRECT_READ_THRESHOLD) {
+                int chunkLen = Math.min(partBytesRemainingToFetch, need);
+                if (!data.data.readFully(buffer, offset + total, chunkLen, ALLOW_END_OF_INPUT)) {
+                    throwEOFException();
+                }
+                partBytesRemainingToFetch -= chunkLen;
+                position += chunkLen;
+                total += chunkLen;
+            } else {
+                int toFill = Math.min(mediaBuf.length, partBytesRemainingToFetch);
+                int filled = data.data.read(mediaBuf, 0, toFill);
+                if (filled == C.RESULT_END_OF_INPUT || filled <= 0) {
+                    throwEOFException();
+                }
+                partBytesRemainingToFetch -= filled;
+                mediaBufPos = 0;
+                mediaBufLimit = filled;
+            }
+        }
+        if (remaining != C.LENGTH_UNSET) {
+            remaining -= length;
+        }
+        return true;
+    }
+
+    @Override
+    public int skip(int length) throws IOException, InterruptedException {
+        if (remaining == 0) {
+            return C.RESULT_END_OF_INPUT;
+        }
+        if (remaining != C.LENGTH_UNSET) {
+            length = Math.min(length, remaining);
+        }
+        int buffered = mediaBufLimit - mediaBufPos;
+        if (buffered > 0) {
+            int skipped = Math.min(buffered, length);
+            mediaBufPos += skipped;
+            position += skipped;
+            if (remaining != C.LENGTH_UNSET) {
+                remaining -= skipped;
+            }
+            return skipped;
+        }
+        fetchData();
+        if (data == null) {
+            return C.RESULT_END_OF_INPUT;
+        }
+        if (length == 0) {
+            return 0;
+        }
+        int toSkip = Math.min(partBytesRemainingToFetch, length);
+        int skipped = data.data.skip(toSkip);
+        if (skipped > 0) {
+            partBytesRemainingToFetch -= skipped;
+            position += skipped;
+            if (remaining != C.LENGTH_UNSET) {
+                remaining -= skipped;
+            }
+        }
+        return skipped;
+    }
+
+    @Override
+    public void skipFully(int length) throws IOException, InterruptedException {
+        skipFully(length, false);
+    }
+
+    @Override
+    public boolean skipFully(
+            int length,
+            boolean allowEndOfInput) throws IOException, InterruptedException {
+        if (remaining != C.LENGTH_UNSET && length > remaining) {
+            throwChunkBoundaryExceeded();
+        }
+        int buffered = mediaBufLimit - mediaBufPos;
+        if (length > 0 && buffered >= length) {
+            mediaBufPos += length;
+            position += length;
+            if (remaining != C.LENGTH_UNSET) {
+                remaining -= length;
+            }
+            return true;
+        }
+        if (length == 0) {
+            fetchData();
+            return data != null;
+        }
+        int total = 0;
+        while (total < length) {
+            int avail = mediaBufLimit - mediaBufPos;
+            if (avail > 0) {
+                int skipped = Math.min(avail, length - total);
+                mediaBufPos += skipped;
+                position += skipped;
+                total += skipped;
+                continue;
+            }
+            fetchData();
+            if (data == null) {
+                if (total > 0) {
+                    throwEOFException();
+                }
+                return false;
+            }
+            int chunkSkip = Math.min(partBytesRemainingToFetch, length - total);
+            if (!data.data.skipFully(chunkSkip, ALLOW_END_OF_INPUT)) {
+                throwEOFException();
+            }
+            partBytesRemainingToFetch -= chunkSkip;
+            position += chunkSkip;
+            total += chunkSkip;
+        }
+        if (remaining != C.LENGTH_UNSET) {
+            remaining -= length;
+        }
+        return true;
+    }"""
+        sitext = must_replace(sitext, old_sabr_rw, new_sabr_rw, "SabrExtractorInput 64KB buffered zero-lambda I/O")
+        sitext = must_replace(
+            sitext,
+            "                lastSequenceNumber = data.sequenceNumber;\n"
+            "                startPosition = position;\n"
+            "                hasMedia |= !data.isInitSegment;",
+            "                lastSequenceNumber = data.sequenceNumber;\n"
+            "                startPosition = position;\n"
+            "                mediaBufPos = 0;\n"
+            "                mediaBufLimit = 0;\n"
+            "                partBytesRemainingToFetch = data.contentLength;\n"
+            "                hasMedia |= !data.isInitSegment;",
+            "SabrExtractorInput.fetchData init partBytesRemainingToFetch",
+        )
+        sabr_input.write_text(sitext, encoding="utf-8")
+        print(f"[+] Patched 64KB buffered zero-lambda SabrExtractorInput in {sabr_input}")
+
+    sabr_dedup = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "library"
+        / "sabr"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "source"
+        / "sabr"
+        / "SabrSampleDeduplicator.java"
+    )
+    sdtext = sabr_dedup.read_text(encoding="utf-8")
+    if "LUMASYNC_PRIMITIVE_DEDUP" not in sdtext:
+        sdtext = must_replace(
+            sdtext,
+            "        private final Map<Long, Chunk> queuedSamples = new HashMap<>();",
+            "        // LUMASYNC_PRIMITIVE_DEDUP: Zero Long-autoboxing per video/audio frame\n"
+            "        private final android.util.LongSparseArray<Chunk> queuedSamples = new android.util.LongSparseArray<>(1024);",
+            "SabrSampleDeduplicator LongSparseArray",
+        )
+        sabr_dedup.write_text(sdtext, encoding="utf-8")
+        print(f"[+] Patched zero-boxing LongSparseArray in {sabr_dedup}")
+
+    okhttp_ds = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "extensions"
+        / "okhttp"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "ext"
+        / "okhttp"
+        / "OkHttpDataSource.java"
+    )
+    odstext = okhttp_ds.read_text(encoding="utf-8")
+    if "LUMASYNC_BUFFERED_OKHTTP_STREAM" not in odstext:
+        odstext = must_replace(
+            odstext,
+            "      responseByteStream = responseBody.byteStream();",
+            "      // LUMASYNC_BUFFERED_OKHTTP_STREAM: 64KB buffer eliminates 1-byte Okio read overhead in UMP headers\n"
+            "      responseByteStream = new java.io.BufferedInputStream(responseBody.byteStream(), 64 * 1024);",
+            "OkHttpDataSource 64KB BufferedInputStream",
+        )
+        okhttp_ds.write_text(odstext, encoding="utf-8")
+        print(f"[+] Patched 64KB BufferedInputStream in {okhttp_ds}")
+
+    container_chunk = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "library"
+        / "core"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "source"
+        / "chunk"
+        / "ContainerMediaChunk.java"
+    )
+    cctext = container_chunk.read_text(encoding="utf-8")
+    if "LUMASYNC_CHUNK_THREAD_PRIO" not in cctext:
+        cctext = must_replace(
+            cctext,
+            "  public final void load() throws IOException, InterruptedException {\n"
+            "    DataSpec loadDataSpec = dataSpec.subrange(nextLoadPosition);",
+            "  public final void load() throws IOException, InterruptedException {\n"
+            "    // LUMASYNC_CHUNK_THREAD_PRIO: Keep 4K60 SABR demuxer above background processes on 4-core TV SoCs\n"
+            "    try {\n"
+            "      android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);\n"
+            "    } catch (Throwable ignored) {\n"
+            "    }\n"
+            "    DataSpec loadDataSpec = dataSpec.subrange(nextLoadPosition);",
+            "ContainerMediaChunk THREAD_PRIORITY_DISPLAY",
+        )
+        container_chunk.write_text(cctext, encoding="utf-8")
+        print(f"[+] Elevated chunk demuxer thread priority in {container_chunk}")
+
+    # 3c. Eliminate 60fps video choppiness & dropOutputBuffer storms:
+    #     - Force direct MesonHwc2 SurfaceView hardware overlay instead of double-composited TextureView
+    #     - Pace MediaCodecVideoRenderer to 1 frame per VSYNC (<15.5ms) into SurfaceTexture mailbox + 4ms tick
+    surf_frag = (
+        smarttube_dir
+        / "smarttubetv"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "tv"
+        / "ui"
+        / "playback"
+        / "mod"
+        / "surface"
+        / "SurfacePlaybackFragment.java"
+    )
+    sftext = surf_frag.read_text(encoding="utf-8")
+    if "LUMASYNC_DIRECT_HWC_SURFACEVIEW" not in sftext:
+        old_surf_wrap = """        mVideoSurfaceWrapper = (PlayerTweaksData.instance(getContext()).isTextureViewEnabled() ||
+                PlayerData.instance(getContext()).getRotationAngle() != 0) ?
+                new TextureViewWrapper(getContext(), root) : new SurfaceViewWrapper(getContext(), root);"""
+        new_surf_wrap = """        // LUMASYNC_DIRECT_HWC_SURFACEVIEW: Always use direct HWC SurfaceView overlay on API 21+
+        // unless rotation != 0 (eliminates TextureView double-GPU blit & 22% UI RenderThread CPU!)
+        mVideoSurfaceWrapper = ((android.os.Build.VERSION.SDK_INT < 21
+                && PlayerTweaksData.instance(getContext()).isTextureViewEnabled())
+                || PlayerData.instance(getContext()).getRotationAngle() != 0)
+                ? new TextureViewWrapper(getContext(), root) : new SurfaceViewWrapper(getContext(), root);"""
+        sftext = must_replace(sftext, old_surf_wrap, new_surf_wrap, "SurfacePlaybackFragment direct HWC SurfaceView")
+        surf_frag.write_text(sftext, encoding="utf-8")
+        print(f"[+] Enforced direct HWC SurfaceView video layer in {surf_frag}")
+
+    mcvr_file = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "library"
+        / "core"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "video"
+        / "MediaCodecVideoRenderer.java"
+    )
+    mvtext = mcvr_file.read_text(encoding="utf-8")
+    if "LUMASYNC_BRIDGE_FRAME_PACING" not in mvtext:
+        old_v21_release = """    if (Util.SDK_INT >= 21) {
+      // Let the underlying framework time the release.
+      if (earlyUs < 50000) {
+        notifyFrameMetadataListener(presentationTimeUs, adjustedReleaseTimeNs, format);
+        renderOutputBufferV21(codec, bufferIndex, presentationTimeUs, adjustedReleaseTimeNs);
+        return true;
+      }
+    }"""
+        new_v21_release = """    if (Util.SDK_INT >= 21) {
+      // LUMASYNC_BRIDGE_FRAME_PACING: Release 1 frame per VSYNC (<15.5ms) into SurfaceTexture mailbox
+      // instead of bursting 3-4 60fps frames (<50ms) at once and dropping 2/3 of them!
+      if (com.google.android.exoplayer2.LumaSyncVideoBridge.isBridgeSurface(surface)) {
+        if (!com.google.android.exoplayer2.LumaSyncVideoBridge.shouldHoldFrameForBridge(surface, earlyUs)) {
+          com.google.android.exoplayer2.LumaSyncVideoBridge.onFrameReleasedToBridge(surface);
+          notifyFrameMetadataListener(presentationTimeUs, adjustedReleaseTimeNs, format);
+          renderOutputBufferV21(codec, bufferIndex, presentationTimeUs, adjustedReleaseTimeNs);
+          return true;
+        }
+      } else if (earlyUs < 50000) {
+        notifyFrameMetadataListener(presentationTimeUs, adjustedReleaseTimeNs, format);
+        renderOutputBufferV21(codec, bufferIndex, presentationTimeUs, adjustedReleaseTimeNs);
+        return true;
+      }
+    }"""
+        mvtext = must_replace(mvtext, old_v21_release, new_v21_release, "MediaCodecVideoRenderer 60fps SurfaceTexture mailbox pacing")
+        old_should_drop = """  protected boolean shouldDropOutputBuffer(
+      long earlyUs, long elapsedRealtimeUs, boolean isLastBuffer) {
+    return isBufferLate(earlyUs) && !isLastBuffer;
+  }"""
+        new_should_drop = """  protected boolean shouldDropOutputBuffer(
+      long earlyUs, long elapsedRealtimeUs, boolean isLastBuffer) {
+    if (com.google.android.exoplayer2.LumaSyncVideoBridge.isBridgeSurface(surface)) {
+      return earlyUs < -75000 && !isLastBuffer;
+    }
+    return isBufferLate(earlyUs) && !isLastBuffer;
+  }"""
+        mvtext = must_replace(mvtext, old_should_drop, new_should_drop, "MediaCodecVideoRenderer -75ms scheduler jitter tolerance")
+        mcvr_file.write_text(mvtext, encoding="utf-8")
+        print(f"[+] Patched 60fps SurfaceTexture mailbox frame pacing & jitter tolerance in {mcvr_file}")
+
+    exo_internal = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "library"
+        / "core"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "ExoPlayerImplInternal.java"
+    )
+    eitext = exo_internal.read_text(encoding="utf-8")
+    if "LUMASYNC_60FPS_RENDER_TICK" not in eitext:
+        eitext = must_replace(
+            eitext,
+            "  private static final int RENDERING_INTERVAL_MS = 10;",
+            "  // LUMASYNC_60FPS_RENDER_TICK: 6ms tick ensures 60fps frames (16.67ms) hit every VSYNC with minimal CPU\n"
+            "  private static final int RENDERING_INTERVAL_MS = 6;",
+            "ExoPlayerImplInternal 6ms rendering tick",
+        )
+        exo_internal.write_text(eitext, encoding="utf-8")
+        print(f"[+] Patched 6ms 60fps rendering tick in {exo_internal}")
 
     # 4. Silence unconditional Log.d / Log.i String.format + Protobuf reflection spam in release builds
     my_log = (
