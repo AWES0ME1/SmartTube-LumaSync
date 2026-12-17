@@ -471,10 +471,8 @@ def patch_cross_package_backup_migration(smarttube_dir: Path) -> None:
 
 
 def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
-    # 1. Fix 4K/4K60 SABR buffer starvation in ExoPlayerInitializer.java:
-    #    Upstream left targetBufferBytes unset (~13 MB video cap from 1080p era) for BUFFER_LOW,
-    #    BUFFER_MEDIUM (default!), and BUFFER_HIGH, causing ExoPlayer to stop loading after a single
-    #    4-second 4K60 VP9 segment (~16-24 MB) and sit idle for 5-7s until rebuffering!
+    # 1. Fix 4K/4K60 SABR buffer sizing in ExoPlayerInitializer.java (heap-aware for 32-bit Android TV
+    #    + prioritizeTimeOverSizeThresholds + lightweight buffer cap for BrowseActivity card previews)
     exo_init = (
         smarttube_dir
         / "common"
@@ -491,6 +489,21 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
     )
     etext = exo_init.read_text(encoding="utf-8")
     if "LUMASYNC_4K_BUFFER_FIX" not in etext:
+        etext = must_replace(
+            etext,
+            "    private final int mMaxBufferBytes;\n",
+            "    private final int mMaxBufferBytes;\n    private final boolean mIsPreviewPlayer;\n",
+            "ExoPlayerInitializer preview field",
+        )
+        etext = must_replace(
+            etext,
+            "        mMaxBufferBytes = deviceRam <= 0 ? 196_000_000 : (int)(deviceRam / 18);\n",
+            "        mMaxBufferBytes = deviceRam <= 0 ? 196_000_000 : (int)(deviceRam / 18);\n"
+            "        mIsPreviewPlayer = (context instanceof android.app.Activity)\n"
+            "                && !context.getClass().getName().endsWith(\"PlaybackActivity\");\n",
+            "ExoPlayerInitializer preview init",
+        )
+
         old_buf = """        // Default values
         int minBufferMs = 30_000;
         int maxBufferMs = 30_000;
@@ -522,45 +535,351 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
                 //bufferForPlaybackMs = 1_000;
                 //bufferForPlaybackAfterRebufferMs = 1_000;
                 break;
-        }"""
-        new_buf = """        // LUMASYNC_4K_BUFFER_FIX: Raise targetBufferBytes above ExoPlayer's 13MB 1080p default so
-        // 4K/4K60 VP9 & AV1 SABR streams buffer a full 25-45s ahead instead of stalling after 1 segment!
-        int minBufferMs = 30_000;
-        int maxBufferMs = 45_000;
-        int bufferForPlaybackMs = 1_500;
-        int bufferForPlaybackAfterRebufferMs = 3_000;
-        int mediumBytes = Math.max(mMaxBufferBytes / 2, 96 * 1024 * 1024);
-        int highBytes = Math.max((mMaxBufferBytes * 3) / 4, 136 * 1024 * 1024);
-        int highestBytes = Math.max(mMaxBufferBytes, 160 * 1024 * 1024);
+        }
 
-        switch (mPlayerData.getVideoBufferType()) {
-            case PlayerData.BUFFER_HIGHEST:
-                minBufferMs = 50_000;
-                maxBufferMs = 100_000;
-                baseBuilder.setTargetBufferBytes(highestBytes);
-                baseBuilder.setBackBuffer(30_000, true);
-                break;
-            case PlayerData.BUFFER_HIGH:
-                minBufferMs = 45_000;
-                maxBufferMs = 75_000;
-                baseBuilder.setTargetBufferBytes(highBytes);
-                baseBuilder.setBackBuffer(25_000, true);
-                break;
-            case PlayerData.BUFFER_MEDIUM:
-            default:
-                baseBuilder.setTargetBufferBytes(mediumBytes);
-                break;
-            case PlayerData.BUFFER_LOW:
-                minBufferMs = 8_000;
-                maxBufferMs = 16_000;
-                baseBuilder.setTargetBufferBytes(36 * 1024 * 1024);
-                break;
-        }"""
+        baseBuilder
+                .setBufferDurationsMs(minBufferMs, maxBufferMs, bufferForPlaybackMs, bufferForPlaybackAfterRebufferMs);"""
+
+        new_buf = """        // LUMASYNC_4K_BUFFER_FIX: Heap-safe 4K SABR forward buffer with time-threshold priority
+        long maxJvmHeap = Runtime.getRuntime().maxMemory();
+        int safeHeapCap = maxJvmHeap > 0 ? (int) Math.min(maxJvmHeap / 3L, 128L * 1024L * 1024L) : 80 * 1024 * 1024;
+        int mediumBytes = Math.min(safeHeapCap, 64 * 1024 * 1024);
+        int highBytes = Math.min(Math.max(safeHeapCap, 80 * 1024 * 1024), 96 * 1024 * 1024);
+        int highestBytes = Math.min(Math.max(safeHeapCap, 96 * 1024 * 1024), 128 * 1024 * 1024);
+
+        int minBufferMs = 35_000;
+        int maxBufferMs = 60_000;
+        int bufferForPlaybackMs = 2_000;
+        int bufferForPlaybackAfterRebufferMs = 4_000;
+
+        if (mIsPreviewPlayer) {
+            minBufferMs = 8_000;
+            maxBufferMs = 14_000;
+            baseBuilder.setTargetBufferBytes(16 * 1024 * 1024);
+        } else {
+            switch (mPlayerData.getVideoBufferType()) {
+                case PlayerData.BUFFER_HIGHEST:
+                    minBufferMs = 55_000;
+                    maxBufferMs = 100_000;
+                    baseBuilder.setTargetBufferBytes(highestBytes);
+                    baseBuilder.setBackBuffer(20_000, true);
+                    break;
+                case PlayerData.BUFFER_HIGH:
+                    minBufferMs = 45_000;
+                    maxBufferMs = 80_000;
+                    baseBuilder.setTargetBufferBytes(highBytes);
+                    baseBuilder.setBackBuffer(15_000, true);
+                    break;
+                case PlayerData.BUFFER_MEDIUM:
+                default:
+                    baseBuilder.setTargetBufferBytes(mediumBytes);
+                    break;
+                case PlayerData.BUFFER_LOW:
+                    minBufferMs = 12_000;
+                    maxBufferMs = 24_000;
+                    baseBuilder.setTargetBufferBytes(32 * 1024 * 1024);
+                    break;
+            }
+            baseBuilder.setPrioritizeTimeOverSizeThresholds(true);
+        }
+
+        baseBuilder
+                .setBufferDurationsMs(minBufferMs, maxBufferMs, bufferForPlaybackMs, bufferForPlaybackAfterRebufferMs);"""
         etext = must_replace(etext, old_buf, new_buf, "ExoPlayerInitializer 4K buffer fix")
         exo_init.write_text(etext, encoding="utf-8")
-        print(f"[+] Patched 4K60 SABR targetBufferBytes in {exo_init}")
+        print(f"[+] Patched 32-bit heap-safe 4K60 SABR LoadControl in {exo_init}")
 
-    # 2. Silence unconditional Log.d / Log.i String.format + Protobuf reflection spam in release builds
+    # 2. Switch media transport off Cronet QUIC UDP (which overflows Android's 165KB kernel UDP Recv-Q
+    #    at 4K bitrates while pegging background-priority ChromiumNet CPU, collapsing QUIC cwnd below 1x!)
+    #    onto kernel-buffered OkHttp TCP with 512KB SO_RCVBUF & 10s SABR read timeout!
+    exo_factory = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "exoplayer"
+        / "ExoMediaSourceFactory.java"
+    )
+    ftext = exo_factory.read_text(encoding="utf-8")
+    if "LUMASYNC_OKHTTP_TCP_FAST" not in ftext:
+        ftext = must_replace(
+            ftext,
+            "    private static final int SABR_READ_TIMEOUT_MS = 4_000;",
+            "    // LUMASYNC_OKHTTP_TCP_FAST\n    private static final int SABR_READ_TIMEOUT_MS = 10_000;",
+            "ExoMediaSourceFactory SABR_READ_TIMEOUT_MS",
+        )
+        old_http_factory = """    private HttpDataSource.Factory buildHttpDataSourceFactory(boolean useBandwidthMeter, int readTimeoutMs) {
+        PlayerTweaksData tweaksData = PlayerTweaksData.instance(mContext);
+        int source = tweaksData.getPlayerDataSource();
+        DefaultBandwidthMeter bandwidthMeter = useBandwidthMeter ? BANDWIDTH_METER : null;
+        return source == PlayerTweaksData.PLAYER_DATA_SOURCE_OKHTTP ? buildOkHttpDataSourceFactory(bandwidthMeter, readTimeoutMs) :
+                        source == PlayerTweaksData.PLAYER_DATA_SOURCE_CRONET && CronetManager.getEngine(mContext) != null ? buildCronetDataSourceFactory(bandwidthMeter, readTimeoutMs) :
+                                buildDefaultHttpDataSourceFactory(bandwidthMeter, readTimeoutMs);
+    }"""
+        new_http_factory = """    private HttpDataSource.Factory buildHttpDataSourceFactory(boolean useBandwidthMeter, int readTimeoutMs) {
+        PlayerTweaksData tweaksData = PlayerTweaksData.instance(mContext);
+        int source = tweaksData.getPlayerDataSource();
+        DefaultBandwidthMeter bandwidthMeter = useBandwidthMeter ? BANDWIDTH_METER : null;
+        // Route Cronet (2) and OkHttp (1) through kernel-buffered TCP OkHttp to prevent 32-bit Android TV
+        // ChromiumNet QUIC UDP Recv-Q packet drops while keeping DefaultHttpDataSource (0) selectable.
+        return (source == PlayerTweaksData.PLAYER_DATA_SOURCE_OKHTTP || source == PlayerTweaksData.PLAYER_DATA_SOURCE_CRONET)
+                ? buildOkHttpDataSourceFactory(bandwidthMeter, readTimeoutMs)
+                : buildDefaultHttpDataSourceFactory(bandwidthMeter, readTimeoutMs);
+    }"""
+        ftext = must_replace(ftext, old_http_factory, new_http_factory, "ExoMediaSourceFactory route Cronet->OkHttp")
+
+        old_okhttp_builder = """    private HttpDataSource.Factory buildOkHttpDataSourceFactory(DefaultBandwidthMeter bandwidthMeter, int readTimeoutMs) {
+        OkHttpClient client = OkHttpManager.instance().getClient();
+        if (readTimeoutMs != client.readTimeoutMillis()) {
+            client = client.newBuilder().readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS).build(); // shares the connection pool
+        }
+        OkHttpDataSourceFactory dataSourceFactory = new OkHttpDataSourceFactory(client, USER_AGENT,
+                bandwidthMeter);
+        addCommonHeaders(dataSourceFactory);
+        return dataSourceFactory;
+    }"""
+        new_okhttp_builder = """    private static javax.net.SocketFactory sHighThroughputTcpFactory;
+
+    private static synchronized javax.net.SocketFactory getHighThroughputTcpFactory() {
+        if (sHighThroughputTcpFactory == null) {
+            final javax.net.SocketFactory delegate = javax.net.SocketFactory.getDefault();
+            sHighThroughputTcpFactory = new javax.net.SocketFactory() {
+                private java.net.Socket tune(java.net.Socket s) {
+                    try {
+                        s.setReceiveBufferSize(512 * 1024);
+                        s.setTcpNoDelay(true);
+                    } catch (Throwable ignored) {
+                    }
+                    return s;
+                }
+                @Override
+                public java.net.Socket createSocket() throws IOException {
+                    return tune(delegate.createSocket());
+                }
+                @Override
+                public java.net.Socket createSocket(String host, int port) throws IOException {
+                    return tune(delegate.createSocket(host, port));
+                }
+                @Override
+                public java.net.Socket createSocket(String host, int port, java.net.InetAddress localHost, int localPort) throws IOException {
+                    return tune(delegate.createSocket(host, port, localHost, localPort));
+                }
+                @Override
+                public java.net.Socket createSocket(java.net.InetAddress host, int port) throws IOException {
+                    return tune(delegate.createSocket(host, port));
+                }
+                @Override
+                public java.net.Socket createSocket(java.net.InetAddress address, int port, java.net.InetAddress localAddress, int localPort) throws IOException {
+                    return tune(delegate.createSocket(address, port, localAddress, localPort));
+                }
+            };
+        }
+        return sHighThroughputTcpFactory;
+    }
+
+    private HttpDataSource.Factory buildOkHttpDataSourceFactory(DefaultBandwidthMeter bandwidthMeter, int readTimeoutMs) {
+        OkHttpClient base = OkHttpManager.instance().getClient();
+        OkHttpClient client = base.newBuilder()
+                .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+                .socketFactory(getHighThroughputTcpFactory())
+                .build();
+        OkHttpDataSourceFactory dataSourceFactory = new OkHttpDataSourceFactory(client, USER_AGENT,
+                bandwidthMeter);
+        addCommonHeaders(dataSourceFactory);
+        return dataSourceFactory;
+    }"""
+        ftext = must_replace(ftext, old_okhttp_builder, new_okhttp_builder, "ExoMediaSourceFactory 512KB TCP OkHttp")
+        exo_factory.write_text(ftext, encoding="utf-8")
+        print(f"[+] Patched kernel-buffered 512KB TCP OkHttp media transport in {exo_factory}")
+
+    utils_file = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "utils"
+        / "Utils.java"
+    )
+    utext = utils_file.read_text(encoding="utf-8")
+    if "LUMASYNC_PREFER_OKHTTP" not in utext:
+        utext = must_replace(
+            utext,
+            '    private static boolean preferOkHttp() {\n        return Helpers.equalsAny(Build.MODEL, "SHIELD Android TV");\n    }',
+            "    // LUMASYNC_PREFER_OKHTTP\n    private static boolean preferOkHttp() {\n        return true;\n    }",
+            "Utils.preferOkHttp",
+        )
+        utils_file.write_text(utext, encoding="utf-8")
+        print(f"[+] Defaulted Android TV network engine to OkHttp in {utils_file}")
+
+    # 3. Fix YouTube SABR 1.0x bitrate server-side pacing in SabrManifest.java + zero-alloc UMPDecoder/SabrStream
+    sabr_manifest = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "library"
+        / "sabr"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "source"
+        / "sabr"
+        / "manifest"
+        / "SabrManifest.java"
+    )
+    smtext = sabr_manifest.read_text(encoding="utf-8")
+    if "LUMASYNC_SABR_BW_HEADROOM" not in smtext:
+        old_bw = """        int bandwidthEstimate = trackType == C.TRACK_TYPE_VIDEO && selectedVideoFormat != null
+                ? selectedVideoFormat.bitrate : selectedAudioFormat != null ? selectedAudioFormat.bitrate : -1;"""
+        new_bw = """        // LUMASYNC_SABR_BW_HEADROOM: Report broadband link headroom (160 Mbps+) instead of exact 1.0x
+        // average track bitrate so YouTube's ustreamer bursts full VBR 4K chunks at line speed!
+        int rawTrackBitrate = trackType == C.TRACK_TYPE_VIDEO && selectedVideoFormat != null
+                ? selectedVideoFormat.bitrate : selectedAudioFormat != null ? selectedAudioFormat.bitrate : -1;
+        long bandwidthEstimate = rawTrackBitrate > 0
+                ? Math.max((long) rawTrackBitrate * 8L, 160_000_000L)
+                : 160_000_000L;"""
+        smtext = must_replace(smtext, old_bw, new_bw, "SabrManifest bandwidthEstimate headroom")
+        sabr_manifest.write_text(smtext, encoding="utf-8")
+        print(f"[+] Patched SABR ClientAbrState bandwidth headroom (160 Mbps+) in {sabr_manifest}")
+
+    ump_decoder = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "library"
+        / "sabr"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "source"
+        / "sabr"
+        / "parser"
+        / "ump"
+        / "UMPDecoder.java"
+    )
+    udtext = ump_decoder.read_text(encoding="utf-8")
+    if "LUMASYNC_FAST_VARINT" not in udtext:
+        old_varint = """    private long readVarInt(StreamWrapper input) throws IOException, InterruptedException {
+        // https://web.archive.org/web/20250430054327/https://github.com/gsuberland/UMP_Format/blob/main/UMP_Format.md
+        // https://web.archive.org/web/20250429151021/https://github.com/davidzeng0/innertube/blob/main/googlevideo/ump.md
+        byte[] buffer = new byte[1];
+        boolean success = input.readFully(buffer, 0, 1, true);
+        if (!success) {
+            // Expected EOF
+            return -1;
+        }
+
+        long byteInt = buffer[0] & 0xFF; // convert to unsigned (0..255)
+        int size = varIntSize(byteInt);
+        long result = 0;
+        int shift = 0;
+
+        if (size != 5) {
+            shift = 8 - size;
+            int mask = (1 << shift) - 1;
+            result |= byteInt & mask;
+        }
+
+        for (int i : Helpers.range(1, size - 1, 1)) {
+            success = input.readFully(buffer, 0, 1, true);
+            if (!success) {
+                return -1;
+            }
+            byteInt = buffer[0] & 0xFF; // convert to unsigned (0..255)
+            result |= byteInt << shift;
+            shift += 8;
+        }
+
+        return result;
+    }"""
+        new_varint = """    // LUMASYNC_FAST_VARINT: Zero-allocation varint reader (eliminates per-part byte[1] + ArrayList boxing)
+    private final byte[] varIntScratch = new byte[5];
+
+    private long readVarInt(StreamWrapper input) throws IOException, InterruptedException {
+        if (!input.readFully(varIntScratch, 0, 1, true)) {
+            return -1;
+        }
+
+        long byteInt = varIntScratch[0] & 0xFFL;
+        int size = varIntSize(byteInt);
+        long result = 0L;
+        int shift = 0;
+
+        if (size != 5) {
+            shift = 8 - size;
+            int mask = (1 << shift) - 1;
+            result |= byteInt & mask;
+        }
+
+        int extra = size - 1;
+        if (extra > 0) {
+            if (!input.readFully(varIntScratch, 1, extra, true)) {
+                return -1;
+            }
+            for (int i = 1; i <= extra; i++) {
+                result |= (varIntScratch[i] & 0xFFL) << shift;
+                shift += 8;
+            }
+        }
+
+        return result;
+    }"""
+        udtext = must_replace(udtext, old_varint, new_varint, "UMPDecoder zero-alloc readVarInt")
+        ump_decoder.write_text(udtext, encoding="utf-8")
+        print(f"[+] Patched zero-allocation UMPDecoder in {ump_decoder}")
+
+    sabr_stream = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "library"
+        / "sabr"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "source"
+        / "sabr"
+        / "parser"
+        / "SabrStream.java"
+    )
+    sstext = sabr_stream.read_text(encoding="utf-8")
+    if "LUMASYNC_QUIET_IGNORED_PARTS" not in sstext:
+        old_next_part = """            if (contains(KNOWN_PARTS, part.partId)) {
+                Log.d(TAG, "Found known part: id=%s, size=%s, position=%s", part.partId, part.size, part.data.getPosition());
+                break;
+            } else {
+                String msg = String.format("Unknown part encountered: id=%s, size=%s, position=%s", part.partId, part.size, part.data.getPosition());"""
+        new_next_part = """            // LUMASYNC_QUIET_IGNORED_PARTS: Fast-skip IGNORED_PARTS (47, 52, 53, etc.) without Log.e + String.format
+            if (contains(KNOWN_PARTS, part.partId)) {
+                Log.d(TAG, "Found known part: id=%s, size=%s, position=%s", part.partId, part.size, part.data.getPosition());
+                break;
+            } else if (contains(IGNORED_PARTS, part.partId)) {
+                part.skip();
+            } else {
+                String msg = String.format("Unknown part encountered: id=%s, size=%s, position=%s", part.partId, part.size, part.data.getPosition());"""
+        sstext = must_replace(sstext, old_next_part, new_next_part, "SabrStream fast-skip IGNORED_PARTS")
+        sabr_stream.write_text(sstext, encoding="utf-8")
+        print(f"[+] Patched fast-skip for IGNORED_PARTS in {sabr_stream}")
+
+    # 4. Silence unconditional Log.d / Log.i String.format + Protobuf reflection spam in release builds
     my_log = (
         smarttube_dir
         / "SharedModules"

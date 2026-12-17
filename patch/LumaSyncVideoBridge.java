@@ -54,7 +54,7 @@ public final class LumaSyncVideoBridge {
   private static final int HEADER_BYTES = 16;
   private static final int PACKET_BYTES = HEADER_BYTES + PIXEL_BYTES;
   private static final int LOOPBACK_PORT = 21100;
-  private static final long MIN_SAMPLE_INTERVAL_MS = 30L; // ~33 Hz GPU sample -> 40 Hz DTLS glide
+  private static final long MIN_SAMPLE_INTERVAL_MS = 42L; // ~24 Hz GPU sample (matches Stremio) -> 40 Hz XYB DTLS glide
 
   private static final byte CMD_FRAME = 1;
   private static final byte CMD_STOP = 2;
