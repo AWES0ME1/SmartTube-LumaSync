@@ -589,6 +589,302 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         exo_init.write_text(etext, encoding="utf-8")
         print(f"[+] Patched 32-bit heap-safe 4K60 SABR LoadControl in {exo_init}")
 
+    etext = exo_init.read_text(encoding="utf-8")
+    if "LUMASYNC_CLEAN_AUDIO_GAIN" not in etext:
+        old_vol_boost = """    private void setupVolumeBoost(SimpleExoPlayer player) {
+        // 5.1 audio cannot be boosted (format isn't supported error)
+        // also, other 2.0 tracks in 5.1 group is already too loud. so cancel them too.
+        float volume = mPlayerTweaksData.isPlayerAutoVolumeEnabled() ? mPlayerData.getPlayerVolume() * 2.0f : mPlayerData.getPlayerVolume();
+        if (volume > 1f && Build.VERSION.SDK_INT >= 19) {
+            mVolumeBooster = new VolumeBooster(true, volume, player);
+            player.addAudioListener(mVolumeBooster);
+        }
+        mVolumeBoost = Math.max(volume, 1f);
+    }"""
+        new_vol_boost = """    // LUMASYNC_CLEAN_AUDIO_GAIN: Eliminate hidden 2x*3x (+15.56 dB) LoudnessEnhancer brickwall compressor
+    // overdrive at <=100% volume; only attach VolumeBooster when user explicitly boosts volume >100%.
+    private void setupVolumeBoost(SimpleExoPlayer player) {
+        float volume = mPlayerData.getPlayerVolume();
+        if (volume > 1.01f && Build.VERSION.SDK_INT >= 19) {
+            mVolumeBooster = new VolumeBooster(true, volume, player);
+            player.addAudioListener(mVolumeBooster);
+        }
+        mVolumeBoost = Math.max(volume, 1f);
+    }"""
+        etext = must_replace(etext, old_vol_boost, new_vol_boost, "ExoPlayerInitializer clean audio gain")
+        exo_init.write_text(etext, encoding="utf-8")
+        print(f"[+] Disabled hidden +15.6dB LoudnessEnhancer overdrive in {exo_init}")
+
+    vol_booster = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "exoplayer"
+        / "other"
+        / "VolumeBooster.java"
+    )
+    vbtext = vol_booster.read_text(encoding="utf-8")
+    if "LUMASYNC_TRUE_DB_GAIN" not in vbtext:
+        vbtext = must_replace(
+            vbtext,
+            "            double gainMb = 20 * Math.log10(mVolume * 3) * 100;",
+            "            // LUMASYNC_TRUE_DB_GAIN\n            double gainMb = 20 * Math.log10(mVolume) * 100;",
+            "VolumeBooster true dB gain",
+        )
+        vol_booster.write_text(vbtext, encoding="utf-8")
+        print(f"[+] Patched true dB gain calculation in {vol_booster}")
+
+    yt_fmt_info = (
+        smarttube_dir
+        / "MediaServiceCore"
+        / "youtubeapi"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "youtubeapi"
+        / "service"
+        / "data"
+        / "YouTubeMediaItemFormatInfo.java"
+    )
+    yfitext = yt_fmt_info.read_text(encoding="utf-8")
+    if "LUMASYNC_CLEAN_LOUDNESS_NORM" not in yfitext:
+        old_vol_lvl = """        if (mLoudnessDb != 0) {
+            // Original tv web: Math.min(1, 10 ** (-loudnessDb / 20))
+            // -5db...5db (0.7...1.4) Base formula: normalLevel*10^(-db/20)
+            // Low test - R.E.M. and high test - Lindemann
+            float normalLevel = (float) Math.pow(10.0f, mLoudnessDb / 20.0f);
+            if (normalLevel > 1.95) { // don't normalize?
+                // System of a Down - Lonely Day
+                //normalLevel = 1.0f;
+                normalLevel = 1.5f;
+            }
+            // Calculate the result as subtract of the video volume and the max volume
+            result = 2.0f - normalLevel;
+        }
+
+        return result / 2;"""
+        new_vol_lvl = """        // LUMASYNC_CLEAN_LOUDNESS_NORM: Use official YouTube TV pure linear ITU-R BS.1770 ReplayGain
+        // attenuation (without dividing by 2 and re-boosting +15.6dB through LoudnessEnhancer compressor)
+        if (mLoudnessDb > 0f) {
+            result = Math.max(0.25f, Math.min(1.0f, (float) Math.pow(10.0, -mLoudnessDb / 20.0)));
+        }
+
+        return result;"""
+        yfitext = must_replace(yfitext, old_vol_lvl, new_vol_lvl, "YouTubeMediaItemFormatInfo pure linear ReplayGain")
+        yt_fmt_info.write_text(yfitext, encoding="utf-8")
+        print(f"[+] Patched official YouTube TV linear ReplayGain loudness normalization in {yt_fmt_info}")
+
+    media_track_file = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "exoplayer"
+        / "selector"
+        / "track"
+        / "MediaTrack.java"
+    )
+    mttext = media_track_file.read_text(encoding="utf-8")
+    if "LUMASYNC_AUDIO_CODEC_WEIGHTS" not in mttext:
+        old_weight = """    public static int getCodecWeight(String codec) {
+        return isVP9Codec(codec) ? sVP9Weight : isAVCCodec(codec) ? sAVCWeight : isAV1Codec(codec) ? sAV1Weight : 0;
+    }"""
+        new_weight = """    // LUMASYNC_AUDIO_CODEC_WEIGHTS: Rank 5.1 (ec-3/ac-3) > native 48kHz Opus > AAC-LC (mp4a.40.2) > HE-AACv2 (mp4a.40.5/29)
+    public static int getCodecWeight(String codec) {
+        if (codec == null) {
+            return 0;
+        }
+        if (isVP9Codec(codec)) {
+            return sVP9Weight;
+        }
+        if (isAVCCodec(codec)) {
+            return sAVCWeight;
+        }
+        if (isAV1Codec(codec)) {
+            return sAV1Weight;
+        }
+        String c = codec.toLowerCase();
+        if (c.contains("ec-3")) {
+            return 40;
+        }
+        if (c.contains("ac-3")) {
+            return 36;
+        }
+        if (c.contains("opus")) {
+            return 24;
+        }
+        if (c.startsWith("mp4a.40.2") || c.equals("mp4a")) {
+            return 18;
+        }
+        if (c.contains("vorbis")) {
+            return 12;
+        }
+        if (c.contains("mp4a")) {
+            return 6;
+        }
+        return 0;
+    }"""
+        mttext = must_replace(mttext, old_weight, new_weight, "MediaTrack audio codec weights")
+        media_track_file.write_text(mttext, encoding="utf-8")
+        print(f"[+] Added 48kHz Opus / AAC-LC audio codec quality weights in {media_track_file}")
+
+    audio_track_file = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "exoplayer"
+        / "selector"
+        / "track"
+        / "AudioTrack.java"
+    )
+    attext = audio_track_file.read_text(encoding="utf-8")
+    if "LUMASYNC_HQ_AUDIO_COMPARE" not in attext:
+        old_at_cmp = """    @Override
+    public int compare(MediaTrack track2) {
+        if (format == null) {
+            return -1;
+        }
+
+        if (track2 == null || track2.format == null) {
+            return 1;
+        }
+
+        int result = -1;
+
+        if (format.id == null && format.language == null && format.bitrate == -1 && codecEquals(this, track2)) {
+            result = 0;
+        } else if (Helpers.equals(format.id, track2.format.id) && drcEquals(format, track2.format)) {
+            result = 1;
+        } else if (!codecEquals(this, track2) || !drcEquals(format, track2.format) || bitrateLessOrEquals(track2.format.bitrate, format.bitrate)) {
+            result = 0;
+        }
+
+        return result;
+    }"""
+        new_at_cmp = """    // LUMASYNC_HQ_AUDIO_COMPARE: Prevent 48-64kbps 44.1kHz HE-AACv2 Parametric Stereo / DRC tracks from
+    // overwriting clean 160kbps 48kHz native Opus or 128kbps AAC-LC stereo tracks!
+    @Override
+    public int compare(MediaTrack track2) {
+        if (format == null) {
+            return -1;
+        }
+
+        if (track2 == null || track2.format == null) {
+            return 1;
+        }
+
+        if (format.id == null && format.language == null && format.bitrate == -1 && codecEquals(this, track2)) {
+            return 0;
+        }
+
+        if (Helpers.equals(format.id, track2.format.id) && drcEquals(format, track2.format)) {
+            return 0;
+        }
+
+        boolean drc1 = TrackSelectorUtil.isDrc(format);
+        boolean drc2 = TrackSelectorUtil.isDrc(track2.format);
+        if (drc1 != drc2) {
+            if (!drc1 && (format.bitrate == -1 || format.bitrate >= 80_000)) {
+                return 1;
+            }
+            if (!drc2 && (track2.format.bitrate == -1 || track2.format.bitrate >= 80_000)) {
+                return -1;
+            }
+        }
+
+        int weight1 = getCodecWeight(format.codecs);
+        int weight2 = getCodecWeight(track2.format.codecs);
+        if (weight1 != weight2) {
+            return weight1 > weight2 ? 1 : -1;
+        }
+
+        if (bitrateLessOrEquals(format.bitrate, track2.format.bitrate)
+                && bitrateLessOrEquals(track2.format.bitrate, format.bitrate)) {
+            return 0;
+        }
+
+        return format.bitrate > track2.format.bitrate ? 1 : -1;
+    }"""
+        attext = must_replace(attext, old_at_cmp, new_at_cmp, "AudioTrack high-bitrate non-DRC Opus comparator")
+        audio_track_file.write_text(attext, encoding="utf-8")
+        print(f"[+] Fixed AudioTrack quality comparator (160kbps 48kHz Opus > HE-AACv2/DRC) in {audio_track_file}")
+
+    player_data_file = (
+        smarttube_dir
+        / "common"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "liskovsoft"
+        / "smartyoutubetv2"
+        / "common"
+        / "prefs"
+        / "PlayerData.java"
+    )
+    pdtext = player_data_file.read_text(encoding="utf-8")
+    if "LUMASYNC_CLEAN_48KHZ_OPUS_DEFAULT" not in pdtext:
+        old_get_fmt = """        MediaTrack track = FormatItem.toMediaTrack(format);
+        if (track != null) {
+            track.isSaved = true;
+        }
+
+        return FormatItem.checkFormat(format, type);"""
+        new_get_fmt = """        // LUMASYNC_CLEAN_48KHZ_OPUS_DEFAULT: Upgrade sticky low-bitrate/DRC/44.1kHz-MP4A saved stereo
+        // formats to native 48kHz non-DRC Opus while preserving user's preferred audio language & 5.1 choices.
+        MediaTrack track = FormatItem.toMediaTrack(format);
+        if (type == FormatItem.TYPE_AUDIO
+                && track != null
+                && track.format != null
+                && !com.liskovsoft.smartyoutubetv2.common.exoplayer.selector.TrackSelectorUtil.is51Audio(track.format)) {
+            String c = track.format.codecs != null ? track.format.codecs.toLowerCase() : "";
+            if (track.format.isDrc
+                    || (track.format.bitrate > 0 && track.format.bitrate < 140_000)
+                    || c.startsWith("mp4a")
+                    || c.equals("ac-3")) {
+                String lang = track.format.language != null ? track.format.language : "null";
+                format = ExoFormatItem.fromAudioSpecs("opus," + lang);
+                track = FormatItem.toMediaTrack(format);
+            }
+        }
+        if (track != null) {
+            track.isSaved = true;
+        }
+
+        return FormatItem.checkFormat(format, type);"""
+        pdtext = must_replace(pdtext, old_get_fmt, new_get_fmt, "PlayerData.getFormat 48kHz Opus normalization")
+        old_def_aud = """    public FormatItem getDefaultAudioFormat() {
+        // Android 4 (probably some others) doesn't support opus (ac3 will be reverted to opus)
+        // Note, 5.1 mp4a doesn't work in 5.1 mode
+        // Use opus (ac3 fallback) on modern devices. vp9 and opus should be supported at the same time?
+        return DeviceHelpers.isVP9ResolutionSupported(2160) ? FormatItem.AUDIO_51_AC3 : FormatItem.AUDIO_HQ_MP4A;
+    }"""
+        new_def_aud = """    public FormatItem getDefaultAudioFormat() {
+        return ExoFormatItem.fromAudioSpecs("opus,null");
+    }"""
+        pdtext = must_replace(pdtext, old_def_aud, new_def_aud, "PlayerData.getDefaultAudioFormat 48kHz Opus")
+        player_data_file.write_text(pdtext, encoding="utf-8")
+        print(f"[+] Defaulted & normalized stereo audio to native 48kHz non-DRC Opus in {player_data_file}")
+
     # 2. Switch media transport off Cronet QUIC UDP (which overflows Android's 165KB kernel UDP Recv-Q
     #    at 4K bitrates while pegging background-priority ChromiumNet CPU, collapsing QUIC cwnd below 1x!)
     #    onto kernel-buffered OkHttp TCP with 512KB SO_RCVBUF & 10s SABR read timeout!
@@ -1490,7 +1786,7 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         mcvr_file.write_text(mvtext, encoding="utf-8")
         print(f"[+] Patched 60fps SurfaceTexture mailbox frame pacing & jitter tolerance in {mcvr_file}")
 
-    exo_internal = (
+    ts_poller = (
         smarttube_dir
         / "exoplayer-amzn-2.10.6"
         / "library"
@@ -1502,19 +1798,27 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         / "google"
         / "android"
         / "exoplayer2"
-        / "ExoPlayerImplInternal.java"
+        / "audio"
+        / "AudioTimestampPoller.java"
     )
-    eitext = exo_internal.read_text(encoding="utf-8")
-    if "LUMASYNC_60FPS_RENDER_TICK" not in eitext:
-        eitext = must_replace(
-            eitext,
-            "  private static final int RENDERING_INTERVAL_MS = 10;",
-            "  // LUMASYNC_60FPS_RENDER_TICK: 6ms tick ensures 60fps frames (16.67ms) hit every VSYNC with minimal CPU\n"
-            "  private static final int RENDERING_INTERVAL_MS = 6;",
-            "ExoPlayerImplInternal 6ms rendering tick",
-        )
-        exo_internal.write_text(eitext, encoding="utf-8")
-        print(f"[+] Patched 6ms 60fps rendering tick in {exo_internal}")
+    tptext = ts_poller.read_text(encoding="utf-8")
+    if "LUMASYNC_RETROGRADE_AUDIO_TS_FIX" not in tptext:
+        old_ts_wrap = """        if (lastTimestampRawPositionFrames > rawPositionFrames) {
+          // The value must have wrapped around.
+          rawTimestampFramePositionWrapCount++;
+        }"""
+        new_ts_wrap = """        // LUMASYNC_RETROGRADE_AUDIO_TS_FIX: Guard against false +27h (1L<<32) wraparound on 1-2 frame
+        // Amlogic/Dolby MS12 AudioTrack.getTimestamp retrograde jitter (b/141913031)
+        if (lastTimestampRawPositionFrames > rawPositionFrames) {
+          if (lastTimestampRawPositionFrames - rawPositionFrames >= 0x7FFFFFFFL) {
+            rawTimestampFramePositionWrapCount++;
+          } else {
+            rawPositionFrames = lastTimestampRawPositionFrames;
+          }
+        }"""
+        tptext = must_replace(tptext, old_ts_wrap, new_ts_wrap, "AudioTimestampPoller retrograde jitter guard")
+        ts_poller.write_text(tptext, encoding="utf-8")
+        print(f"[+] Fixed false 32-bit AudioTimestamp wraparound on retrograde HAL jitter in {ts_poller}")
 
     # 4. Silence unconditional Log.d / Log.i String.format + Protobuf reflection spam in release builds
     my_log = (
