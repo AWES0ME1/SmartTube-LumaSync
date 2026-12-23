@@ -758,7 +758,82 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
     )
     attext = audio_track_file.read_text(encoding="utf-8")
     if "LUMASYNC_HQ_AUDIO_COMPARE" not in attext:
-        old_at_cmp = """    @Override
+        has_vb = "vbEquals(format, track2.format)" in attext
+        if has_vb:
+            old_at_cmp = """    @Override
+    public int compare(MediaTrack track2) {
+        if (format == null) {
+            return -1;
+        }
+
+        if (track2 == null || track2.format == null) {
+            return 1;
+        }
+
+        int result = -1;
+
+        if (format.id == null && format.language == null && format.bitrate == -1 && codecEquals(this, track2)) {
+            result = 0;
+        } else if (Helpers.equals(format.id, track2.format.id) && drcEquals(format, track2.format) && vbEquals(format, track2.format)) {
+            result = 1;
+        } else if (!codecEquals(this, track2) || !drcEquals(format, track2.format) || !vbEquals(format, track2.format) || bitrateLessOrEquals(track2.format.bitrate, format.bitrate)) {
+            result = 0;
+        }
+
+        return result;
+    }"""
+            new_at_cmp = """    // LUMASYNC_HQ_AUDIO_COMPARE: Prevent 48-64kbps 44.1kHz HE-AACv2 Parametric Stereo / DRC / VoiceBoost tracks from
+    // overwriting clean 160kbps 48kHz native Opus or 128kbps AAC-LC stereo tracks!
+    @Override
+    public int compare(MediaTrack track2) {
+        if (format == null) {
+            return -1;
+        }
+
+        if (track2 == null || track2.format == null) {
+            return 1;
+        }
+
+        if (format.id == null && format.language == null && format.bitrate == -1 && codecEquals(this, track2)) {
+            return 0;
+        }
+
+        if (Helpers.equals(format.id, track2.format.id) && drcEquals(format, track2.format) && vbEquals(format, track2.format)) {
+            return 0;
+        }
+
+        boolean vb1 = TrackSelectorUtil.isVb(format);
+        boolean vb2 = TrackSelectorUtil.isVb(track2.format);
+        if (vb1 != vb2) {
+            return !vb1 ? 1 : -1;
+        }
+
+        boolean drc1 = TrackSelectorUtil.isDrc(format);
+        boolean drc2 = TrackSelectorUtil.isDrc(track2.format);
+        if (drc1 != drc2) {
+            if (!drc1 && (format.bitrate == -1 || format.bitrate >= 80_000)) {
+                return 1;
+            }
+            if (!drc2 && (track2.format.bitrate == -1 || track2.format.bitrate >= 80_000)) {
+                return -1;
+            }
+        }
+
+        int weight1 = getCodecWeight(format.codecs);
+        int weight2 = getCodecWeight(track2.format.codecs);
+        if (weight1 != weight2) {
+            return weight1 > weight2 ? 1 : -1;
+        }
+
+        if (bitrateLessOrEquals(format.bitrate, track2.format.bitrate)
+                && bitrateLessOrEquals(track2.format.bitrate, format.bitrate)) {
+            return 0;
+        }
+
+        return format.bitrate > track2.format.bitrate ? 1 : -1;
+    }"""
+        else:
+            old_at_cmp = """    @Override
     public int compare(MediaTrack track2) {
         if (format == null) {
             return -1;
@@ -780,7 +855,7 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
 
         return result;
     }"""
-        new_at_cmp = """    // LUMASYNC_HQ_AUDIO_COMPARE: Prevent 48-64kbps 44.1kHz HE-AACv2 Parametric Stereo / DRC tracks from
+            new_at_cmp = """    // LUMASYNC_HQ_AUDIO_COMPARE: Prevent 48-64kbps 44.1kHz HE-AACv2 Parametric Stereo / DRC tracks from
     // overwriting clean 160kbps 48kHz native Opus or 128kbps AAC-LC stereo tracks!
     @Override
     public int compare(MediaTrack track2) {
@@ -887,7 +962,8 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
 
     # 2. Switch media transport off Cronet QUIC UDP (which overflows Android's 165KB kernel UDP Recv-Q
     #    at 4K bitrates while pegging background-priority ChromiumNet CPU, collapsing QUIC cwnd below 1x!)
-    #    onto kernel-buffered OkHttp TCP with 512KB SO_RCVBUF & 10s SABR read timeout!
+    #    onto kernel-buffered 1MB-socket HTTP/2 + HTTP/1.1 OkHttp with fast 4s ISP-cache failover,
+    #    SABR background session refresh, and crawling-edge cut/failover guard!
     exo_factory = (
         smarttube_dir
         / "common"
@@ -901,12 +977,32 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         / "exoplayer"
         / "ExoMediaSourceFactory.java"
     )
+    sabr_renewal_file = (
+        smarttube_dir
+        / "exoplayer-amzn-2.10.6"
+        / "library"
+        / "sabr"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "google"
+        / "android"
+        / "exoplayer2"
+        / "source"
+        / "sabr"
+        / "SabrSessionRenewal.java"
+    )
+    has_sabr_renewal = sabr_renewal_file.is_file()
+
     ftext = exo_factory.read_text(encoding="utf-8")
     if "LUMASYNC_OKHTTP_TCP_FAST" not in ftext:
         ftext = must_replace(
             ftext,
             "    private static final int SABR_READ_TIMEOUT_MS = 4_000;",
-            "    // LUMASYNC_OKHTTP_TCP_FAST\n    private static final int SABR_READ_TIMEOUT_MS = 10_000;",
+            "    // LUMASYNC_OKHTTP_TCP_FAST: Keep fast 4,000ms read/connect failover so hanging ISP GGC cache nodes\n"
+            "    // switch to Google's Tier-1 CDN before ExoPlayer's 5s playback buffer empties.\n"
+            "    private static final int SABR_READ_TIMEOUT_MS = 4_000;",
             "ExoMediaSourceFactory SABR_READ_TIMEOUT_MS",
         )
         old_http_factory = """    private HttpDataSource.Factory buildHttpDataSourceFactory(boolean useBandwidthMeter, int readTimeoutMs) {
@@ -919,8 +1015,8 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
     }"""
         new_http_factory = """    private HttpDataSource.Factory buildHttpDataSourceFactory(boolean useBandwidthMeter, int readTimeoutMs) {
         DefaultBandwidthMeter bandwidthMeter = useBandwidthMeter ? BANDWIDTH_METER : null;
-        // Route all media data sources (Default/OkHttp/Cronet) through dedicated 1MB-socket-buffered TCP OkHttp
-        // with zero response-body interceptors and 64KB BufferedInputStream to eliminate QUIC UDP overflow & CPU stalls.
+        // Route all media data sources (Default/OkHttp/Cronet) through dedicated 1MB-socket-buffered HTTP/2 OkHttp
+        // with zero response-body interceptors and 64KB BufferedInputStream to eliminate QUIC UDP overflow & CLOSE-WAIT churn.
         return buildOkHttpDataSourceFactory(bandwidthMeter, readTimeoutMs);
     }"""
         ftext = must_replace(ftext, old_http_factory, new_http_factory, "ExoMediaSourceFactory route all media->fast OkHttp")
@@ -979,14 +1075,21 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         if (sFastMediaHttpClient == null) {
             OkHttpClient shared = OkHttpManager.instance().getClient();
             OkHttpClient.Builder b = new OkHttpClient.Builder()
-                    .connectTimeout(15_000, TimeUnit.MILLISECONDS)
+                    .connectTimeout(SABR_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                     .readTimeout(SABR_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                    .writeTimeout(15_000, TimeUnit.MILLISECONDS)
+                    .writeTimeout(8_000, TimeUnit.MILLISECONDS)
                     .connectionPool(new okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
-                    .protocols(java.util.Collections.singletonList(okhttp3.Protocol.HTTP_1_1))
                     .socketFactory(getHighThroughputTcpFactory())
-                    .dns(shared.dns())
-                    .connectionSpecs(shared.connectionSpecs());
+                    .dns(shared.dns());
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                b.protocols(java.util.Arrays.asList(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1));
+                b.connectionSpecs(java.util.Arrays.asList(
+                        okhttp3.ConnectionSpec.MODERN_TLS,
+                        okhttp3.ConnectionSpec.CLEARTEXT));
+            } else {
+                b.protocols(java.util.Collections.singletonList(okhttp3.Protocol.HTTP_1_1));
+                b.connectionSpecs(shared.connectionSpecs());
+            }
             if (shared.proxy() != null) {
                 b.proxy(shared.proxy());
             }
@@ -998,16 +1101,252 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
     private HttpDataSource.Factory buildOkHttpDataSourceFactory(DefaultBandwidthMeter bandwidthMeter, int readTimeoutMs) {
         OkHttpClient client = getFastMediaHttpClient();
         if (readTimeoutMs != client.readTimeoutMillis()) {
-            client = client.newBuilder().readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS).build();
+            client = client.newBuilder()
+                    .connectTimeout(Math.min(readTimeoutMs, 10_000), TimeUnit.MILLISECONDS)
+                    .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+                    .build();
         }
         OkHttpDataSourceFactory dataSourceFactory = new OkHttpDataSourceFactory(client, USER_AGENT,
                 bandwidthMeter);
         addCommonHeaders(dataSourceFactory);
         return dataSourceFactory;
     }"""
-        ftext = must_replace(ftext, old_okhttp_builder, new_okhttp_builder, "ExoMediaSourceFactory 1MB zero-interceptor TCP OkHttp")
+        ftext = must_replace(ftext, old_okhttp_builder, new_okhttp_builder, "ExoMediaSourceFactory 1MB HTTP/2 fast OkHttp")
+
+        if has_sabr_renewal:
+            old_sabr_manifest = """    private SabrManifest getSabrManifest(MediaItemFormatInfo formatInfo) {
+        SabrManifestParser parser = new SabrManifestParser();
+        return parser.parse(formatInfo);
+    }"""
+            new_sabr_manifest = """    private SabrManifest getSabrManifest(MediaItemFormatInfo formatInfo) {
+        SabrManifestParser parser = new SabrManifestParser();
+        SabrManifest manifest = parser.parse(formatInfo);
+        final String videoId = formatInfo != null ? formatInfo.getVideoId() : null;
+        if (manifest != null && videoId != null && !videoId.isEmpty()) {
+            manifest.setSessionRefresher((reloadPlaybackToken, callback) ->
+                    Utils.post(() -> {
+                        try {
+                            com.liskovsoft.mediaserviceinterfaces.ServiceManager sm =
+                                    com.liskovsoft.youtubeapi.service.YouTubeServiceManager.instance();
+                            sm.reloadPlayerResponse(videoId, reloadPlaybackToken);
+                            com.liskovsoft.sharedutils.rx.RxHelper.execute(
+                                    sm.getMediaItemService().getFormatInfoObserve(videoId),
+                                    refreshed -> {
+                                        com.google.android.exoplayer2.source.sabr.manifest.SabrSession session =
+                                                refreshed != null && !refreshed.isUnplayable() && refreshed.containsSabrFormats()
+                                                        ? SabrManifestParser.parseSession(refreshed) : null;
+                                        callback.onSession(session);
+                                    },
+                                    error -> {
+                                        Log.e(TAG, "SABR session refresh failed for %s: %s", videoId, error.getMessage());
+                                        callback.onSession(null);
+                                    }
+                            );
+                        } catch (Throwable t) {
+                            Log.e(TAG, "SABR session refresh error: %s", t.getMessage());
+                            callback.onSession(null);
+                        }
+                    })
+            );
+        }
+        return manifest;
+    }"""
+            ftext = must_replace(ftext, old_sabr_manifest, new_sabr_manifest, "ExoMediaSourceFactory SabrSessionRefresher")
+
+            old_sabr_ds = """    private DataSource.Factory getSabrMediaDataSourceFactory() {
+        if (mSabrMediaDataSourceFactory == null) {
+            mSabrMediaDataSourceFactory = buildDataSourceFactory(USE_BANDWIDTH_METER, SABR_READ_TIMEOUT_MS);
+        }
+
+        return mSabrMediaDataSourceFactory;
+    }"""
+            new_sabr_ds = """    private DataSource.Factory getSabrMediaDataSourceFactory() {
+        if (mSabrMediaDataSourceFactory == null) {
+            final DataSource.Factory baseFactory = buildDataSourceFactory(USE_BANDWIDTH_METER, SABR_READ_TIMEOUT_MS);
+            mSabrMediaDataSourceFactory = () -> new LumaSabrCrawlGuardDataSource(baseFactory.createDataSource());
+        }
+
+        return mSabrMediaDataSourceFactory;
+    }
+
+    /**
+     * Cuts crawling/trickling SABR responses on congested ISP GGC cache nodes (where trickle packets prevent the 4s
+     * socket readTimeout from firing) so DefaultSabrChunkSource immediately switches to Google's Tier-1 CDN via
+     * maybeUseNextCdn() and renews crawling sessions via SabrSessionRenewal before ExoPlayer's buffer runs dry.
+     */
+    private static final class LumaSabrCrawlGuardDataSource implements DataSource,
+            com.google.android.exoplayer2.source.sabr.SabrNextHost.Receiver,
+            com.google.android.exoplayer2.source.sabr.SabrSessionRenewal.Receiver {
+        private static final long CRAWL_WINDOW_MS = 2_800L;
+        private static final long COLD_START_TRICKLE_MS = 4_200L;
+        private static final long SLOW_OPEN_FAILOVER_MS = 2_200L;
+        private static final long MIN_PROVEN_BYTES = 64L * 1024L;
+        private static final int MAX_CUTS_PER_SESSION = 3;
+
+        private static long sProvenBytes = 0L;
+        private static long sProvenMs = 0L;
+        private static int sProvenCount = 0;
+
+        private final DataSource mUpstream;
+        private volatile com.google.android.exoplayer2.source.sabr.SabrNextHost mNextHost;
+        private volatile com.google.android.exoplayer2.source.sabr.SabrSessionRenewal mSessionRenewal;
+
+        private com.google.android.exoplayer2.upstream.DataSpec mDataSpec;
+        private boolean mIsWatched;
+        private boolean mWasCut;
+        private int mRequestSessionId = -1;
+        private int mLastCutSessionId = -2;
+        private int mCutsInSession = 0;
+        private long mOpenedAtMs;
+        private long mFirstByteAtMs;
+        private long mLastByteAtMs;
+        private long mBytesRead;
+
+        LumaSabrCrawlGuardDataSource(DataSource upstream) {
+            mUpstream = upstream;
+        }
+
+        private static synchronized void recordProvenTransfer(long bytes, long durationMs) {
+            if (bytes < MIN_PROVEN_BYTES || durationMs <= 0L) {
+                return;
+            }
+            if (sProvenCount >= 12) {
+                sProvenBytes /= 2L;
+                sProvenMs = Math.max(1L, sProvenMs / 2L);
+                sProvenCount = 6;
+            }
+            sProvenBytes += bytes;
+            sProvenMs += durationMs;
+            sProvenCount++;
+        }
+
+        private static synchronized long getProvenKbps() {
+            return (sProvenCount >= 2 && sProvenMs > 0L) ? (sProvenBytes * 8L) / sProvenMs : -1L;
+        }
+
+        @Override
+        public void setNextHost(com.google.android.exoplayer2.source.sabr.SabrNextHost nextHost) {
+            mNextHost = nextHost;
+        }
+
+        @Override
+        public void setSessionRenewal(com.google.android.exoplayer2.source.sabr.SabrSessionRenewal renewal) {
+            mSessionRenewal = renewal;
+        }
+
+        @Override
+        public void addTransferListener(com.google.android.exoplayer2.upstream.TransferListener transferListener) {
+            mUpstream.addTransferListener(transferListener);
+        }
+
+        @Override
+        public long open(com.google.android.exoplayer2.upstream.DataSpec dataSpec) throws IOException {
+            mDataSpec = null;
+            mIsWatched = false;
+            mWasCut = false;
+            long t0 = android.os.SystemClock.elapsedRealtime();
+            long len = mUpstream.open(dataSpec);
+            long openElapsed = android.os.SystemClock.elapsedRealtime() - t0;
+
+            mDataSpec = dataSpec;
+            mIsWatched = dataSpec.isFlagSet(com.google.android.exoplayer2.upstream.DataSpec.FLAG_MEDIA_AT_LINE_SPEED);
+            com.google.android.exoplayer2.source.sabr.SabrSessionRenewal renewal = mSessionRenewal;
+            mRequestSessionId = renewal != null ? renewal.getRequestSessionId() : -1;
+            if (mRequestSessionId != mLastCutSessionId) {
+                mLastCutSessionId = mRequestSessionId;
+                mCutsInSession = 0;
+            }
+            mOpenedAtMs = android.os.SystemClock.elapsedRealtime();
+            mFirstByteAtMs = -1L;
+            mLastByteAtMs = -1L;
+            mBytesRead = 0L;
+
+            if (openElapsed >= SLOW_OPEN_FAILOVER_MS && mNextHost != null && dataSpec.uri != null) {
+                try {
+                    mNextHost.moveToNextHost(dataSpec.uri.toString());
+                } catch (Throwable ignored) {
+                }
+            }
+            return len;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int readLength) throws IOException {
+            int n = mUpstream.read(buffer, offset, readLength);
+            if (!mIsWatched || n <= 0) {
+                return n;
+            }
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (mFirstByteAtMs < 0L) {
+                mFirstByteAtMs = now;
+            }
+            mLastByteAtMs = now;
+            mBytesRead += n;
+
+            long elapsed = now - mFirstByteAtMs;
+            if (elapsed < 1_500L) {
+                return n;
+            }
+            long currentKbps = (mBytesRead * 8L) / Math.max(1L, elapsed);
+
+            com.google.android.exoplayer2.source.sabr.SabrSessionRenewal renewal = mSessionRenewal;
+            if (renewal != null && mRequestSessionId >= 0 && renewal.getSessionId() != mRequestSessionId && currentKbps < 5_000L) {
+                mWasCut = true;
+                throw new HttpDataSource.HttpDataSourceException(
+                        new java.net.SocketTimeoutException("SABR session swapped while crawling at " + currentKbps + " kbps"),
+                        mDataSpec,
+                        HttpDataSource.HttpDataSourceException.TYPE_READ);
+            }
+
+            if (elapsed < CRAWL_WINDOW_MS || mCutsInSession >= MAX_CUTS_PER_SESSION) {
+                return n;
+            }
+
+            long provenKbps = getProvenKbps();
+            boolean provenCrawl = provenKbps >= 12_000L && currentKbps < 4_500L && (currentKbps * 4L) < provenKbps;
+            boolean coldTrickle = provenKbps < 0L && elapsed >= COLD_START_TRICKLE_MS && currentKbps < 2_200L;
+            if (provenCrawl || coldTrickle) {
+                mWasCut = true;
+                mCutsInSession++;
+                if (mCutsInSession >= 2 && renewal != null && mRequestSessionId >= 0) {
+                    try {
+                        renewal.renewSession(mRequestSessionId);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                throw new HttpDataSource.HttpDataSourceException(
+                        new java.net.SocketTimeoutException("SABR crawl cut at " + currentKbps + " kbps"),
+                        mDataSpec,
+                        HttpDataSource.HttpDataSourceException.TYPE_READ);
+            }
+            return n;
+        }
+
+        @androidx.annotation.Nullable
+        @Override
+        public Uri getUri() {
+            return mUpstream.getUri();
+        }
+
+        @Override
+        public java.util.Map<String, List<String>> getResponseHeaders() {
+            return mUpstream.getResponseHeaders();
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (mDataSpec != null && mIsWatched && !mWasCut && mBytesRead >= MIN_PROVEN_BYTES && mLastByteAtMs > mOpenedAtMs) {
+                recordProvenTransfer(mBytesRead, mLastByteAtMs - mOpenedAtMs);
+            }
+            mDataSpec = null;
+            mIsWatched = false;
+            mUpstream.close();
+        }
+    }"""
+            ftext = must_replace(ftext, old_sabr_ds, new_sabr_ds, "ExoMediaSourceFactory LumaSabrCrawlGuardDataSource")
+
         exo_factory.write_text(ftext, encoding="utf-8")
-        print(f"[+] Patched kernel-buffered 1MB zero-interceptor TCP OkHttp media transport in {exo_factory}")
+        print(f"[+] Patched HTTP/2 4s-failover OkHttp + SABR session refresh & crawl-cut guard in {exo_factory}")
 
     utils_file = (
         smarttube_dir
@@ -1310,20 +1649,44 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
             "    private int partBytesRemainingToFetch;\n",
             "SabrExtractorInput fields",
         )
-        sitext = must_replace(
-            sitext,
-            "        isInitEnded = false;\n        hasMedia = false;\n        isResponseEnded = false;\n    }",
-            "        isInitEnded = false;\n        hasMedia = false;\n        isResponseEnded = false;\n"
-            "        mediaBufPos = 0;\n        mediaBufLimit = 0;\n        partBytesRemainingToFetch = 0;\n    }",
-            "SabrExtractorInput.init reset buffer",
-        )
-        sitext = must_replace(
-            sitext,
-            "        remaining = C.LENGTH_UNSET;\n        hasMedia = false;\n        isResponseEnded = false;\n    }",
-            "        remaining = C.LENGTH_UNSET;\n        hasMedia = false;\n        isResponseEnded = false;\n"
-            "        mediaBufPos = 0;\n        mediaBufLimit = 0;\n        partBytesRemainingToFetch = 0;\n    }",
-            "SabrExtractorInput.dispose reset buffer",
-        )
+        if "isInitResponseTold = false;" in sitext:
+            sitext = must_replace(
+                sitext,
+                "        isInitEnded = false;\n        hasMedia = false;\n        isResponseEnded = false;\n        isInitResponseTold = false;\n    }",
+                "        isInitEnded = false;\n        hasMedia = false;\n        isResponseEnded = false;\n        isInitResponseTold = false;\n"
+                "        mediaBufPos = 0;\n        mediaBufLimit = 0;\n        partBytesRemainingToFetch = 0;\n    }",
+                "SabrExtractorInput.init reset buffer (33.02+)",
+            )
+            sitext = must_replace(
+                sitext,
+                "        remaining = C.LENGTH_UNSET;\n        hasMedia = false;\n        isResponseEnded = false;\n        isInitResponseTold = false;\n    }",
+                "        remaining = C.LENGTH_UNSET;\n        hasMedia = false;\n        isResponseEnded = false;\n        isInitResponseTold = false;\n"
+                "        mediaBufPos = 0;\n        mediaBufLimit = 0;\n        partBytesRemainingToFetch = 0;\n    }",
+                "SabrExtractorInput.dispose reset buffer (33.02+)",
+            )
+        else:
+            sitext = must_replace(
+                sitext,
+                "        isInitEnded = false;\n        hasMedia = false;\n        isResponseEnded = false;\n    }",
+                "        isInitEnded = false;\n        hasMedia = false;\n        isResponseEnded = false;\n"
+                "        mediaBufPos = 0;\n        mediaBufLimit = 0;\n        partBytesRemainingToFetch = 0;\n    }",
+                "SabrExtractorInput.init reset buffer",
+            )
+            sitext = must_replace(
+                sitext,
+                "        remaining = C.LENGTH_UNSET;\n        hasMedia = false;\n        isResponseEnded = false;\n    }",
+                "        remaining = C.LENGTH_UNSET;\n        hasMedia = false;\n        isResponseEnded = false;\n"
+                "        mediaBufPos = 0;\n        mediaBufLimit = 0;\n        partBytesRemainingToFetch = 0;\n    }",
+                "SabrExtractorInput.dispose reset buffer",
+            )
+        if "data = null; // the rest of its segment isn't read" in sitext:
+            sitext = must_replace(
+                sitext,
+                "        data = null; // the rest of its segment isn't read",
+                "        data = null; // the rest of its segment isn't read\n"
+                "        mediaBufPos = 0;\n        mediaBufLimit = 0;\n        partBytesRemainingToFetch = 0;",
+                "SabrExtractorInput.endInitResponseAtSample reset buffer",
+            )
         old_sabr_rw = """    @Override
     public int read(byte[] buffer, int offset, int length) throws IOException, InterruptedException {
         return forward(length, newLength -> data.data.read(buffer, offset, newLength));

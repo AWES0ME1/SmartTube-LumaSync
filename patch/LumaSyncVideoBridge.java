@@ -49,13 +49,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @TargetApi(21)
 public final class LumaSyncVideoBridge {
 
-  private static final int SAMPLE_W = 32;
-  private static final int SAMPLE_H = 18;
+  private static final int SAMPLE_W = 64;
+  private static final int SAMPLE_H = 36;
   private static final int PIXEL_BYTES = SAMPLE_W * SAMPLE_H * 4;
   private static final int HEADER_BYTES = 16;
   private static final int PACKET_BYTES = HEADER_BYTES + PIXEL_BYTES;
   private static final int LOOPBACK_PORT = 21100;
-  private static final long MIN_SAMPLE_INTERVAL_MS = 45L; // ~22 Hz GPU sample -> 40 Hz XYB DTLS glide
+  private static final long MIN_SAMPLE_INTERVAL_MS = 24L; // Captures 100% of 24/30fps frames + ~38Hz on 60fps
   private static final long MAX_BRIDGE_EARLY_RELEASE_US = 48_000L; // Keep decoder pool fed while gating 1 frame per updateTexImage()
   private static final long MAX_MAILBOX_HOLD_NS = 18_000_000L; // 18ms safety cap while awaiting GL updateTexImage()
 
@@ -71,7 +71,12 @@ public final class LumaSyncVideoBridge {
   private static final String LUMASYNC_ACTION = "com.goldenaspens.lumasync.ACTION_DIRECT_BRIDGE";
 
   private static final String VERTEX_SHADER =
-      "attribute vec4 aPosition;\n"
+      "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+          + "precision highp float;\n"
+          + "#else\n"
+          + "precision mediump float;\n"
+          + "#endif\n"
+          + "attribute vec4 aPosition;\n"
           + "attribute vec4 aTexCoord;\n"
           + "uniform mat4 uTexMatrix;\n"
           + "varying vec2 vTexCoord;\n"
@@ -87,6 +92,40 @@ public final class LumaSyncVideoBridge {
           + "uniform samplerExternalOES sTexture;\n"
           + "void main() {\n"
           + "  gl_FragColor = texture2D(sTexture, vTexCoord);\n"
+          + "}\n";
+
+  // 16-tap (4x4 stratified bilinear) anti-aliasing shader for the 32x18 sample FBO pass so stars,
+  // sparkles, and fine high-frequency textures are area-averaged instead of pinhole-aliased!
+  private static final String SAMPLE_BOX16_FRAGMENT_SHADER =
+      "#extension GL_OES_EGL_image_external : require\n"
+          + "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+          + "precision highp float;\n"
+          + "#else\n"
+          + "precision mediump float;\n"
+          + "#endif\n"
+          + "varying vec2 vTexCoord;\n"
+          + "uniform samplerExternalOES sTexture;\n"
+          + "uniform vec2 uSubStepX;\n"
+          + "uniform vec2 uSubStepY;\n"
+          + "void main() {\n"
+          + "  vec2 dx0 = -1.5 * uSubStepX;\n"
+          + "  vec2 dx1 = -0.5 * uSubStepX;\n"
+          + "  vec2 dx2 =  0.5 * uSubStepX;\n"
+          + "  vec2 dx3 =  1.5 * uSubStepX;\n"
+          + "  vec2 r0 = vTexCoord - 1.5 * uSubStepY;\n"
+          + "  vec2 r1 = vTexCoord - 0.5 * uSubStepY;\n"
+          + "  vec2 r2 = vTexCoord + 0.5 * uSubStepY;\n"
+          + "  vec2 r3 = vTexCoord + 1.5 * uSubStepY;\n"
+          + "  vec4 acc =\n"
+          + "      texture2D(sTexture, r0 + dx0) + texture2D(sTexture, r0 + dx1) +\n"
+          + "      texture2D(sTexture, r0 + dx2) + texture2D(sTexture, r0 + dx3) +\n"
+          + "      texture2D(sTexture, r1 + dx0) + texture2D(sTexture, r1 + dx1) +\n"
+          + "      texture2D(sTexture, r1 + dx2) + texture2D(sTexture, r1 + dx3) +\n"
+          + "      texture2D(sTexture, r2 + dx0) + texture2D(sTexture, r2 + dx1) +\n"
+          + "      texture2D(sTexture, r2 + dx2) + texture2D(sTexture, r2 + dx3) +\n"
+          + "      texture2D(sTexture, r3 + dx0) + texture2D(sTexture, r3 + dx1) +\n"
+          + "      texture2D(sTexture, r3 + dx2) + texture2D(sTexture, r3 + dx3);\n"
+          + "  gl_FragColor = acc * 0.0625;\n"
           + "}\n";
 
   private final Context appContext;
@@ -108,10 +147,16 @@ public final class LumaSyncVideoBridge {
   private int surfaceQueryCountdown = 0;
 
   private int program;
+  private int sampleProgram;
   private int oesTexId;
   private int aPosLoc = -1;
   private int aTexLoc = -1;
   private int uTexMatrixLoc = -1;
+  private int sAPosLoc = -1;
+  private int sATexLoc = -1;
+  private int sUTexMatrixLoc = -1;
+  private int sUSubStepXLoc = -1;
+  private int sUSubStepYLoc = -1;
 
   private final int[] sharedTexIds = new int[2];
   private final int[] displayFboIds = new int[2];
@@ -501,6 +546,13 @@ public final class LumaSyncVideoBridge {
                   }
                   oesTexId = 0;
                 }
+                if (sampleProgram != 0) {
+                  try {
+                    GLES20.glDeleteProgram(sampleProgram);
+                  } catch (Throwable ignored) {
+                  }
+                  sampleProgram = 0;
+                }
                 if (program != 0) {
                   try {
                     GLES20.glDeleteProgram(program);
@@ -753,6 +805,13 @@ public final class LumaSyncVideoBridge {
     aTexLoc = GLES20.glGetAttribLocation(program, "aTexCoord");
     uTexMatrixLoc = GLES20.glGetUniformLocation(program, "uTexMatrix");
 
+    sampleProgram = createProgram(VERTEX_SHADER, SAMPLE_BOX16_FRAGMENT_SHADER);
+    sAPosLoc = GLES20.glGetAttribLocation(sampleProgram, "aPosition");
+    sATexLoc = GLES20.glGetAttribLocation(sampleProgram, "aTexCoord");
+    sUTexMatrixLoc = GLES20.glGetUniformLocation(sampleProgram, "uTexMatrix");
+    sUSubStepXLoc = GLES20.glGetUniformLocation(sampleProgram, "uSubStepX");
+    sUSubStepYLoc = GLES20.glGetUniformLocation(sampleProgram, "uSubStepY");
+
     int[] tex = new int[1];
     GLES20.glGenTextures(1, tex, 0);
     oesTexId = tex[0];
@@ -991,7 +1050,7 @@ public final class LumaSyncVideoBridge {
 
       GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, displayFboIds[currentWriteSlot]);
       GLES20.glViewport(0, 0, SAMPLE_W, SAMPLE_H);
-      drawOesQuad(sampleTexCoords);
+      drawAntiAliasedSampleQuad(sampleTexCoords);
     }
 
     // Full-resolution video display blit onto SurfaceView HWC layer in FIFO queue mode (swapInterval 1)
@@ -1058,6 +1117,29 @@ public final class LumaSyncVideoBridge {
       }
     } catch (Throwable ignored) {
     }
+  }
+
+  private void drawAntiAliasedSampleQuad(FloatBuffer texCoords) {
+    GLES20.glUseProgram(sampleProgram);
+    GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
+    GLES20.glUniformMatrix4fv(sUTexMatrixLoc, 1, false, texMatrix, 0);
+
+    float invQuarterW = 0.25f / (float) SAMPLE_W;
+    float invQuarterH = 0.25f / (float) SAMPLE_H;
+    GLES20.glUniform2f(sUSubStepXLoc, texMatrix[0] * invQuarterW, texMatrix[1] * invQuarterW);
+    GLES20.glUniform2f(sUSubStepYLoc, texMatrix[4] * invQuarterH, texMatrix[5] * invQuarterH);
+
+    GLES20.glEnableVertexAttribArray(sAPosLoc);
+    GLES20.glVertexAttribPointer(sAPosLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices);
+
+    GLES20.glEnableVertexAttribArray(sATexLoc);
+    GLES20.glVertexAttribPointer(sATexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords);
+
+    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+    GLES20.glDisableVertexAttribArray(sAPosLoc);
+    GLES20.glDisableVertexAttribArray(sATexLoc);
   }
 
   private void drawOesQuad(FloatBuffer texCoords) {

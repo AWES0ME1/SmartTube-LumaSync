@@ -5,3 +5,6 @@ dist/
 *.keystore
 keystore.properties
 __pycache__/
+
+/releases/
+*.apk

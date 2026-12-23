@@ -1,8 +1,14 @@
 name: Sync Official SmartTube & Build LumaSync OTA
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'patch/**'
+      - '.github/workflows/sync-smarttube.yml'
   schedule:
-    # Check yuliskov/SmartTube for new official releases every 6 hours
+    # Check yuliskov/SmartTube for new official releases or master version bumps every 6 hours
     - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
@@ -24,24 +30,46 @@ jobs:
       - name: Checkout LumaSync patcher repo
         uses: actions/checkout@v6
 
-      - name: Check latest upstream yuliskov/SmartTube release
+      - name: Check latest upstream yuliskov/SmartTube release or master version bump
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
         run: |
           set -euo pipefail
-          UPSTREAM_TAG=$(gh api repos/yuliskov/SmartTube/releases?per_page=10 --jq '[.[] | select(.draft == false)] | .[0].tag_name')
-          echo "Latest upstream SmartTube tag: ${UPSTREAM_TAG}"
+          LATEST_REL_TAG=$(gh api repos/yuliskov/SmartTube/releases?per_page=10 --jq '[.[] | select(.draft == false)] | .[0].tag_name')
+          REL_GRADLE=$(gh api "repos/yuliskov/SmartTube/contents/smarttubetv/build.gradle?ref=${LATEST_REL_TAG}" --jq '.content' | tr -d '\n' | base64 -d)
+          MASTER_GRADLE=$(gh api "repos/yuliskov/SmartTube/contents/smarttubetv/build.gradle?ref=master" --jq '.content' | tr -d '\n' | base64 -d)
+
+          REL_CODE=$(echo "${REL_GRADLE}" | grep -Eo 'versionCode[[:space:]]+[0-9]+' | head -n1 | awk '{print $2}')
+          MASTER_CODE=$(echo "${MASTER_GRADLE}" | grep -Eo 'versionCode[[:space:]]+[0-9]+' | head -n1 | awk '{print $2}')
+          MASTER_NAME=$(echo "${MASTER_GRADLE}" | grep -Eo 'versionName[[:space:]]+"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+
+          echo "Latest upstream GitHub Release tag: ${LATEST_REL_TAG} (versionCode=${REL_CODE})"
+          echo "Latest upstream master branch: ${MASTER_NAME} (versionCode=${MASTER_CODE})"
+
+          if [[ -n "${MASTER_CODE}" && -n "${REL_CODE}" ]] && (( MASTER_CODE > REL_CODE )); then
+            UPSTREAM_REF="master"
+            UPSTREAM_TAG="${MASTER_NAME}"
+            echo "Upstream master (${MASTER_NAME}, code=${MASTER_CODE}) is ahead of release tag ${LATEST_REL_TAG} (code=${REL_CODE}); building from master."
+          else
+            UPSTREAM_REF="${LATEST_REL_TAG}"
+            UPSTREAM_TAG="${LATEST_REL_TAG}"
+          fi
+
           RELEASE_TAG="v${UPSTREAM_TAG}"
+          echo "upstream_ref=${UPSTREAM_REF}" >> "$GITHUB_OUTPUT"
           echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
-          if [[ "${FORCE_REBUILD}" != "true" ]] && gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+          if [[ "${FORCE_REBUILD}" == "true" || "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            echo "Rebuilding SmartTube Luma ${RELEASE_TAG} (ref=${UPSTREAM_REF}) due to patch push / force_rebuild..."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Release ${RELEASE_TAG} already exists. Nothing to build."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Building new SmartTube Luma release ${RELEASE_TAG}..."
+            echo "Building new SmartTube Luma release ${RELEASE_TAG} (ref=${UPSTREAM_REF})..."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -70,10 +98,10 @@ jobs:
           yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
           "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "build-tools;30.0.3"
 
-      - name: Clone official yuliskov/SmartTube at ${{ steps.check.outputs.upstream_tag }}
+      - name: Clone official yuliskov/SmartTube at ${{ steps.check.outputs.upstream_ref }} (${{ steps.check.outputs.upstream_tag }})
         if: steps.check.outputs.should_build == 'true'
         run: |
-          git clone --branch "${{ steps.check.outputs.upstream_tag }}" --depth 1 --recurse-submodules --shallow-submodules https://github.com/yuliskov/SmartTube.git ./SmartTubeSrc
+          git clone --branch "${{ steps.check.outputs.upstream_ref }}" --depth 1 --recurse-submodules --shallow-submodules https://github.com/yuliskov/SmartTube.git ./SmartTubeSrc
 
       - name: Restore persistent release signing keystore & apply LumaSync 38 Hz hook
         if: steps.check.outputs.should_build == 'true'
