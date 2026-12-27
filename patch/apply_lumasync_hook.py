@@ -504,7 +504,47 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
             "ExoPlayerInitializer preview init",
         )
 
-        old_buf = """        // Default values
+        old_buf_3304 = """        // Default values
+        int minBufferMs = 30_000;
+        int maxBufferMs = 30_000;
+        int bufferForPlaybackMs = 2_500;
+        int bufferForPlaybackAfterRebufferMs = 5_000;
+
+        // The samples from the keyframe before the position are kept: a resume goes back to it inside the buffer, rather than loading
+        // its segment again (see ExoPlayerController#setResumePositionMs). Up to a keyframe interval of video played.
+        baseBuilder.setBackBuffer(0, true);
+
+        switch (mPlayerData.getVideoBufferType()) {
+            case PlayerData.BUFFER_HIGHEST:
+                minBufferMs = 50_000;
+                maxBufferMs = 100_000;
+                // Infinite buffer works awfully on live streams. Constant stuttering.
+                //maxBufferMs = 36_000_000; // technical infinity, recommended here a very high number, the max will be based on setTargetBufferBytes() value
+                baseBuilder
+                        .setTargetBufferBytes(mMaxBufferBytes);
+                baseBuilder.setBackBuffer(minBufferMs, true);
+                break;
+            case PlayerData.BUFFER_HIGH:
+                minBufferMs = 50_000;
+                maxBufferMs = 50_000;
+                baseBuilder.setBackBuffer(minBufferMs, true);
+                break;
+            case PlayerData.BUFFER_MEDIUM:
+                //minBufferMs = 30_000;
+                //maxBufferMs = 30_000;
+                break;
+            case PlayerData.BUFFER_LOW:
+                minBufferMs = 5_000; // LIVE fix
+                maxBufferMs = 5_000; // LIVE fix
+                //bufferForPlaybackMs = 1_000;
+                //bufferForPlaybackAfterRebufferMs = 1_000;
+                break;
+        }
+
+        baseBuilder
+                .setBufferDurationsMs(minBufferMs, maxBufferMs, bufferForPlaybackMs, bufferForPlaybackAfterRebufferMs);"""
+
+        old_buf_legacy = """        // Default values
         int minBufferMs = 30_000;
         int maxBufferMs = 30_000;
         int bufferForPlaybackMs = 2_500;
@@ -557,6 +597,8 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
             maxBufferMs = 14_000;
             baseBuilder.setTargetBufferBytes(16 * 1024 * 1024);
         } else {
+            // Keep samples from the keyframe before playback position for instant segment-free resume (33.04+)
+            baseBuilder.setBackBuffer(0, true);
             switch (mPlayerData.getVideoBufferType()) {
                 case PlayerData.BUFFER_HIGHEST:
                     minBufferMs = 55_000;
@@ -585,6 +627,7 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
 
         baseBuilder
                 .setBufferDurationsMs(minBufferMs, maxBufferMs, bufferForPlaybackMs, bufferForPlaybackAfterRebufferMs);"""
+        old_buf = old_buf_3304 if old_buf_3304.replace("\r\n", "\n") in etext.replace("\r\n", "\n") else old_buf_legacy
         etext = must_replace(etext, old_buf, new_buf, "ExoPlayerInitializer 4K buffer fix")
         exo_init.write_text(etext, encoding="utf-8")
         print(f"[+] Patched 32-bit heap-safe 4K60 SABR LoadControl in {exo_init}")
@@ -1114,11 +1157,12 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         ftext = must_replace(ftext, old_okhttp_builder, new_okhttp_builder, "ExoMediaSourceFactory 1MB HTTP/2 fast OkHttp")
 
         if has_sabr_renewal:
-            old_sabr_manifest = """    private SabrManifest getSabrManifest(MediaItemFormatInfo formatInfo) {
+            if "new SabrSessionRefresher(" not in ftext:
+                old_sabr_manifest = """    private SabrManifest getSabrManifest(MediaItemFormatInfo formatInfo) {
         SabrManifestParser parser = new SabrManifestParser();
         return parser.parse(formatInfo);
     }"""
-            new_sabr_manifest = """    private SabrManifest getSabrManifest(MediaItemFormatInfo formatInfo) {
+                new_sabr_manifest = """    private SabrManifest getSabrManifest(MediaItemFormatInfo formatInfo) {
         SabrManifestParser parser = new SabrManifestParser();
         SabrManifest manifest = parser.parse(formatInfo);
         final String videoId = formatInfo != null ? formatInfo.getVideoId() : null;
@@ -1151,7 +1195,7 @@ def patch_performance_and_4k_buffering(smarttube_dir: Path) -> None:
         }
         return manifest;
     }"""
-            ftext = must_replace(ftext, old_sabr_manifest, new_sabr_manifest, "ExoMediaSourceFactory SabrSessionRefresher")
+                ftext = must_replace(ftext, old_sabr_manifest, new_sabr_manifest, "ExoMediaSourceFactory SabrSessionRefresher")
 
             old_sabr_ds = """    private DataSource.Factory getSabrMediaDataSourceFactory() {
         if (mSabrMediaDataSourceFactory == null) {
